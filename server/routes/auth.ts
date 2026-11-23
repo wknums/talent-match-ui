@@ -5,6 +5,9 @@ import { userRepo } from '../storage/repos/index.js'
 import { auditService } from '../services/audit.js'
 import type { AuthorizationRepositories } from '../services/authorization.js'
 import { setCurrentUser, getCurrentUser } from '../session.js'
+import type { createAdministrationTransitionVerifier } from '../services/administration-transition.js'
+import { ensureCorrelationId, mapAuthorizationError, sendAuthorizationError } from '../services/authorization-errors.js'
+import type { AdministrationRepository, AdministrationTarget } from '../storage/types.js'
 
 function sha256(input: string): string {
   return createHash('sha256').update(input).digest('hex')
@@ -15,6 +18,10 @@ export interface AuthRouterOptions {
   authMiddleware?: RequestHandler
   audit?: AuthorizationAuditWriter
   users?: Pick<AuthorizationRepositories['users'], 'update'>
+  candidateAuthMiddleware?: RequestHandler
+  candidateVerifier?: ReturnType<typeof createAdministrationTransitionVerifier>
+  administrationReadback?: { repository: Pick<AdministrationRepository, 'getCommitted'>; target: AdministrationTarget;
+    stack: 'stack-a'; runtimeVersion: string; capabilityInventoryVersion: string }
 }
 
 export function createAuthRouter(options: AuthRouterOptions = {}) {
@@ -32,15 +39,47 @@ export function createAuthRouter(options: AuthRouterOptions = {}) {
 
   if (mode === 'entra') {
     if (!options.authMiddleware) throw new Error('Entra auth middleware is required.')
+    if (options.candidateAuthMiddleware && options.candidateVerifier) {
+      router.post('/admin-transition/verify', options.candidateAuthMiddleware, async (req: AuthenticatedRequest, res, next) => {
+        const body = req.body
+        const correlationId = ensureCorrelationId(req, res)
+        if (!body || typeof body !== 'object' || Array.isArray(body)
+          || Object.keys(body).length !== 2 || !Object.keys(body).every(key => ['transitionId', 'candidateVersion'].includes(key))
+          || typeof body.transitionId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(body.transitionId)
+          || !Number.isSafeInteger(body.candidateVersion) || body.candidateVersion < 1) {
+          return sendAuthorizationError(req, res, mapAuthorizationError(undefined, { code: 'invalid_scope', statusCode: 400 }))
+        }
+        try {
+          if (!req.entraClaims) return sendAuthorizationError(req, res, mapAuthorizationError(undefined, { code: 'auth_required', statusCode: 401 }))
+          const receipt = await options.candidateVerifier!.verify(body, req.entraClaims, correlationId)
+          return res.status(201).json(receipt)
+        } catch (error) {
+          const status = (error as { statusCode?: number }).statusCode
+          if (![403, 409].includes(status ?? 0)) return next(error)
+          return sendAuthorizationError(req, res, mapAuthorizationError(error, { code: 'forbidden', statusCode: status! }))
+        }
+      })
+    }
 
     router.get('/me', options.authMiddleware, async (req: AuthenticatedRequest, res, next) => {
       try {
         const context = req.authorizationContext!
+        const readback = options.administrationReadback
+        const committed = readback ? await readback.repository.getCommitted(readback.target) : undefined
         await profileUsers.update(context.userId, { lastLogin: new Date().toISOString() })
         await audit.appendAuthorizationEvent(context.objectId, 'auth.login.succeeded', context.userId, {
           subjectObjectId: context.objectId,
           tenantId: context.tenantId,
           result: 'succeeded',
+          ...(committed && committed.authorityVersion === context.authorityVersion && committed.mode === context.administrationMode ? {
+            committedTransitionId: committed.committedTransitionId, authorityVersion: context.authorityVersion,
+            administrationMode: context.administrationMode, globalRole: context.globalRole,
+            principalObjectId: committed.groupObjectId ?? committed.legacyIndividualObjectId ?? undefined,
+            environmentKey: committed.environmentKey, sqlTargetKey: committed.sqlTargetKey,
+            stack: readback!.stack, runtimeVersion: readback!.runtimeVersion,
+            capabilityInventoryVersion: readback!.capabilityInventoryVersion,
+            proofValidUntil: context.adminEntitlement?.validUntil,
+          } : {}),
         }, String(res.getHeader('X-Correlation-ID')))
         res.json(context)
       } catch (err) {

@@ -1,7 +1,7 @@
 import { getPool, isAzureSql, sql } from '../db.js'
 import { T } from '../table-names.js'
 import type { Job, JobConfigVersion, JobStats } from '../../../src/types/index.js'
-import { parseRubricEnvelope, projectLegacyRubric } from '../../services/rubric-conversion.js'
+import { parseRubricEnvelope, projectDesiredCriteria, projectLegacyRubric, projectMustHaves } from '../../services/rubric-conversion.js'
 
 function parseJson<T>(val: string | null | undefined, fallback: T): T {
   if (!val) return fallback
@@ -63,8 +63,8 @@ function normalizeDesiredCriteria(raw: unknown): JobConfigVersion['desiredCriter
 function rowToConfigVersion(r: any): JobConfigVersion {
   const rubricEnvelope = parseRubricEnvelope(r.RubricJson)
   const rubric = rubricEnvelope ? projectLegacyRubric(rubricEnvelope) : normalizeRubricCategories(parseJson(r.RubricJson, []))
-  const mustHaves = normalizeMustHaves(parseJson(r.MustHavesJson, []))
-  const desiredCriteria = normalizeDesiredCriteria(parseJson(r.DesiredCriteriaJson, []))
+  const mustHaves = rubricEnvelope ? projectMustHaves(rubricEnvelope) : normalizeMustHaves(parseJson(r.MustHavesJson, []))
+  const desiredCriteria = rubricEnvelope ? projectDesiredCriteria(rubricEnvelope) : normalizeDesiredCriteria(parseJson(r.DesiredCriteriaJson, []))
 
   return {
     versionId: r.Id,
@@ -407,6 +407,16 @@ export const jobRepo = {
       .input('jobId', sql.NVarChar, jobId)
       .query(`SELECT * FROM ${T('JobConfigVersions')} WHERE JobId = @jobId ORDER BY CreatedAt`)
     return result.recordset.map(rowToConfigVersion)
+  },
+
+  async getLatestApprovedConfig(jobId: string): Promise<JobConfigVersion | undefined> {
+    const pool = await getPool()
+    const result = await pool.request()
+      .input('jobId', sql.NVarChar, jobId)
+      .query(`SELECT * FROM ${T('JobConfigVersions')}
+        WHERE JobId = @jobId AND LOWER(RubricApprovalStatus) = 'approved'
+        ORDER BY VersionNumber DESC OFFSET 0 ROWS FETCH NEXT 1 ROWS ONLY`)
+    return result.recordset[0] ? rowToConfigVersion(result.recordset[0]) : undefined
   },
 
   async updateConfigVersionField(versionId: string, field: string, value: string): Promise<void> {

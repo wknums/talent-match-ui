@@ -58,6 +58,13 @@ export async function getPool(): Promise<any> {
   return _pool
 }
 
+export async function closeAzureSqlPool(): Promise<void> {
+  if (!isAzureSql) throw new Error('Only an Azure SQL connection pool can be refreshed.')
+  const pool = _pool
+  _pool = null
+  if (pool) await pool.close()
+}
+
 export async function getStorageProvider(): Promise<import('./types.js').StorageProvider> {
   const [{ userRepo }, { organizationRepo }, { roleAssignmentRepo }, { accessManagementRepo }, { extractionInstructionRepo }, { jobSpecExtractionRepo }, { uploadRepo }] = await Promise.all([
     import('./repos/user-repo.js'),
@@ -68,6 +75,7 @@ export async function getStorageProvider(): Promise<import('./types.js').Storage
     import('./repos/job-spec-extraction-repo.js'),
     import('./repos/upload-repo.js'),
   ])
+  const { administrationRepo } = await import('./repos/administration-repo.js')
   return {
     users: userRepo,
     organizations: organizationRepo,
@@ -76,6 +84,7 @@ export async function getStorageProvider(): Promise<import('./types.js').Storage
     extractionInstructions: extractionInstructionRepo,
     jobSpecExtractions: jobSpecExtractionRepo,
     uploads: uploadRepo,
+    administration: administrationRepo,
   }
 }
 
@@ -100,6 +109,9 @@ async function createMssqlPool() {
           database: azureSqlSettings.database,
           connectionTimeout: 90_000,
           requestTimeout: 180_000,
+          pool: {
+            acquireTimeoutMillis: 30_000,
+          },
           options: {
             encrypt: true,
             trustServerCertificate: false,
@@ -200,6 +212,10 @@ function normalizeErrorMessage(error: unknown): string {
 }
 
 function isTransientAzureSqlConnectionError(error: unknown): boolean {
+  if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+    && ['ESOCKET', 'ETIMEOUT', 'ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE'].includes(error.code.toUpperCase())) {
+    return true
+  }
   const message = normalizeErrorMessage(error).toLowerCase()
 
   const transientMessageFragments = [
@@ -208,6 +224,7 @@ function isTransientAzureSqlConnectionError(error: unknown): boolean {
     'etimedout',
     'econnreset',
     'econnrefused',
+    'socket hang up',
     'transient',
     'temporarily unavailable',
     'service is busy',
@@ -435,7 +452,7 @@ function ensureSqliteEntraUsersSchema(db: any): void {
   `)
 }
 
-function ensureSqliteAuthorizationAggregateSchema(db: any): void {
+export function ensureSqliteAuthorizationAggregateSchema(db: any): void {
   ensureSqliteColumn(db, 'Users', 'AuthorizationVersion', 'INTEGER NOT NULL DEFAULT 0')
   if (!sqliteTableExists(db, 'OrganizationMemberships') || !sqliteTableExists(db, 'DepartmentMemberships')) return
 
@@ -518,6 +535,147 @@ function ensureSqliteAuthorizationAggregateSchema(db: any): void {
       ON RoleAssignments (TenantId, UserObjectId, Role, OrganizationId, DepartmentId)
       WHERE Status = 'active' AND Source = 'delegated';
   `)
+}
+
+/** Additive, transactional upgrade of the shared authority schema on a populated local store. */
+export function ensureSqliteAdministrationSchema(db: any): void {
+  if (!sqliteTableExists(db, 'RoleGroupMappings') || !sqliteTableExists(db, 'RoleAssignments')) return
+  const foreignKeys = db.pragma('foreign_keys', { simple: true })
+  const schema = readFileSync(resolve(import.meta.dirname, 'schema-sqlite.sql'), 'utf8')
+  const administration = schema.split('-- 20. SYSTEM ADMINISTRATION')[1]?.split('-- 19. OPTIONAL PARALLEL UPLOADS')[0]
+  const canonicalAssignment = schema.match(/CREATE TABLE IF NOT EXISTS RoleAssignments \([\s\S]*?\n\);/)?.[0]
+  if (!administration || !canonicalAssignment) throw new Error('Shared administration migration definition is missing.')
+  // The marker's trailing comment is not SQL; start with its first CREATE.
+  const administrationSql = administration.slice(administration.indexOf('CREATE TABLE'))
+  db.pragma('foreign_keys = OFF')
+  try {
+    db.exec('BEGIN IMMEDIATE')
+    ensureSqliteColumn(db, 'RoleGroupMappings', 'Purpose',
+      "TEXT NOT NULL DEFAULT 'scoped' CHECK (Purpose IN ('scoped', 'system_admin'))")
+    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS UQ_RoleGroupMappings_IdTenantGroup
+      ON RoleGroupMappings (Id, TenantId, GroupObjectId)`)
+    ensureSqliteColumn(db, 'RoleAssignments', 'ManagementSource',
+      "TEXT NOT NULL DEFAULT 'independent' CHECK (ManagementSource IN ('deployment', 'application', 'independent'))")
+    ensureSqliteColumn(db, 'RoleAssignments', 'ManagedTransitionId', 'TEXT NULL')
+    if (sqliteTableExists(db, 'AdministrationTransitions')) {
+      ensureSqliteColumn(db, 'AdministrationTransitions', 'SupersedesTransitionId', 'TEXT NULL')
+      ensureSqliteColumn(db, 'AdministrationTransitions', 'SupersededByTransitionId', 'TEXT NULL')
+      ensureSqliteColumn(db, 'AdministrationTransitions', 'SupersededAt', 'TEXT NULL')
+      for (const index of ['UX_AdministrationTransitions_LiveTarget', 'IX_AdministrationTransitions_TargetKey']) {
+        const definition = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name=?").get(index)?.sql
+        if (definition && !definition.includes('SupersededByTransitionId')) {
+          db.exec(`DROP INDEX "${index}";
+            CREATE UNIQUE INDEX "${index}" ON AdministrationTransitions(TargetKey)
+            WHERE Phase NOT IN ('complete','rolled_back') AND SupersededByTransitionId IS NULL;`)
+        }
+      }
+    }
+    db.exec(administrationSql)
+    const definition = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'RoleAssignments'").get()?.sql ?? ''
+    if (!definition.includes("CHECK (Source IN ('group', 'delegated', 'bootstrap'))")
+      || !definition.includes('REFERENCES AdministrationTransitions')) {
+      const createUpgrade = canonicalAssignment.replace('CREATE TABLE IF NOT EXISTS RoleAssignments',
+        'CREATE TABLE RoleAssignments_AdministrationUpgrade')
+      db.exec(createUpgrade)
+      const columns = db.prepare('PRAGMA table_info(RoleAssignments)').all().map((column: { name: string }) => column.name)
+      const targetColumns = new Set(db.prepare('PRAGMA table_info(RoleAssignments_AdministrationUpgrade)').all()
+        .map((column: { name: string }) => column.name))
+      if (columns.some((name: string) => !targetColumns.has(name))) {
+        throw new Error('Unrecognized assignment columns require a reviewed additive migration.')
+      }
+      const names = columns.map((name: string) => `"${name.replaceAll('"', '""')}"`).join(', ')
+      db.exec(`INSERT INTO RoleAssignments_AdministrationUpgrade (${names}) SELECT ${names} FROM RoleAssignments;
+        DROP TABLE RoleAssignments;
+        ALTER TABLE RoleAssignments_AdministrationUpgrade RENAME TO RoleAssignments;`)
+    }
+    const receiptDefinition = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='VerificationReceipts'").get()?.sql ?? ''
+    if (receiptDefinition && !receiptDefinition.includes("Stack <> 'sql'")) {
+      const canonical = schema.match(/CREATE TABLE IF NOT EXISTS VerificationReceipts \([\s\S]*?\n\);/)?.[0]
+      if (!canonical) throw new Error('Shared receipt migration definition is missing.')
+      db.exec(canonical.replace('CREATE TABLE IF NOT EXISTS VerificationReceipts', 'CREATE TABLE VerificationReceipts_AppProofUpgrade'))
+      const columns = db.prepare('PRAGMA table_info(VerificationReceipts)').all().map((column: { name: string }) => column.name)
+      const targetColumns = new Set(db.prepare('PRAGMA table_info(VerificationReceipts_AppProofUpgrade)').all().map((column: { name: string }) => column.name))
+      if (columns.some((name: string) => !targetColumns.has(name))) throw new Error('Unrecognized receipt columns require a reviewed additive migration.')
+      const names = columns.map((name: string) => `"${name.replaceAll('"', '""')}"`).join(',')
+      db.exec(`INSERT INTO VerificationReceipts_AppProofUpgrade (${names}) SELECT ${names} FROM VerificationReceipts;
+        DROP TABLE VerificationReceipts;
+        ALTER TABLE VerificationReceipts_AppProofUpgrade RENAME TO VerificationReceipts;`)
+      db.exec(administrationSql) // Recreate guarded receipt indexes; immutable old receipt rows are retained, never trusted as new SQL proof.
+    }
+    db.exec(`DROP INDEX IF EXISTS UX_RoleAssignments_ActiveGroup;
+      CREATE UNIQUE INDEX UX_RoleAssignments_ActiveGroup
+        ON RoleAssignments (TenantId, UserObjectId, RoleGroupMappingId)
+        WHERE Status = 'active' AND Source = 'group' AND RoleGroupMappingId IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS UX_RoleAssignments_ActiveDelegatedOrganization
+        ON RoleAssignments (TenantId, UserObjectId, Role, OrganizationId)
+        WHERE Status = 'active' AND Source = 'delegated' AND DepartmentId IS NULL;`)
+    const violations = db.prepare('PRAGMA foreign_key_check').all()
+    if (violations.length) throw new Error('Administration upgrade rejected inconsistent foreign-key context.')
+    db.exec('COMMIT')
+  } catch (error) {
+    if (db.inTransaction) db.exec('ROLLBACK')
+    throw error
+  } finally {
+    db.pragma(`foreign_keys = ${foreignKeys ? 'ON' : 'OFF'}`)
+  }
+}
+
+/** Normalize only exact unambiguous legacy display pairs; never guess blank/partial scope. */
+export function ensureSqliteJobAuthorizationScopes(db: any): void {
+  if (!sqliteTableExists(db, 'Jobs') || !sqliteTableExists(db, 'Organizations') || !sqliteTableExists(db, 'Departments')) return
+  const jobs = db.prepare('SELECT Id,Organisation,Department,OrganizationId,DepartmentId FROM Jobs').all()
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    for (const job of jobs) {
+      if (job.OrganizationId && job.DepartmentId) {
+        const pair = db.prepare('SELECT Id FROM Departments WHERE Id=? AND OrganizationId=?').get(job.DepartmentId, job.OrganizationId)
+        if (!pair) throw new Error('An existing job requires explicit valid organization/department scope.')
+        continue
+      }
+      const organizationName = job.Organisation?.trim()
+      const departmentName = job.Department?.trim()
+      if (!organizationName || !departmentName || Boolean(job.OrganizationId) !== Boolean(job.DepartmentId))
+        throw new Error('A legacy job requires explicit organization/department scope before readiness.')
+      let organizations = db.prepare("SELECT Id FROM Organizations WHERE Name=? AND Status='active'").all(organizationName)
+      if (organizations.length > 1) throw new Error('A legacy job requires explicit unambiguous organization scope.')
+      if (!organizations.length) {
+        const key = randomUUID()
+        db.prepare("INSERT INTO Organizations (Id,Name,UpdatedBy) VALUES (?,?,'system:schema-backfill')").run(key, organizationName)
+        organizations = [{ Id: key }]
+      }
+      const organizationId = organizations[0].Id
+      let departments = db.prepare("SELECT Id FROM Departments WHERE OrganizationId=? AND Name=? AND Status='active'").all(organizationId, departmentName)
+      if (departments.length > 1) throw new Error('A legacy job requires explicit unambiguous department scope.')
+      if (!departments.length) {
+        const key = randomUUID()
+        db.prepare("INSERT INTO Departments (Id,OrganizationId,Name,UpdatedBy) VALUES (?,?,?,'system:schema-backfill')")
+          .run(key, organizationId, departmentName)
+        departments = [{ Id: key }]
+      }
+      db.prepare('UPDATE Jobs SET OrganizationId=?,DepartmentId=? WHERE Id=?').run(organizationId, departments[0].Id, job.Id)
+    }
+    // Guard every future write after the staging/backfill boundary, without rebuilding
+    // a populated Jobs table or losing newer workload columns.
+    db.exec(`CREATE TRIGGER IF NOT EXISTS Jobs_AuthorizationScope_Insert BEFORE INSERT ON Jobs
+      WHEN NEW.OrganizationId IS NULL OR NEW.DepartmentId IS NULL OR NOT EXISTS
+        (SELECT 1 FROM Departments WHERE Id=NEW.DepartmentId AND OrganizationId=NEW.OrganizationId)
+      BEGIN SELECT RAISE(ABORT,'A job requires explicit valid organization/department scope.'); END;
+      CREATE TRIGGER IF NOT EXISTS Jobs_AuthorizationScope_Update BEFORE UPDATE OF OrganizationId,DepartmentId ON Jobs
+      WHEN NEW.OrganizationId IS NULL OR NEW.DepartmentId IS NULL OR NOT EXISTS
+        (SELECT 1 FROM Departments WHERE Id=NEW.DepartmentId AND OrganizationId=NEW.OrganizationId)
+      BEGIN SELECT RAISE(ABORT,'A job requires explicit valid organization/department scope.'); END;
+      CREATE TRIGGER IF NOT EXISTS Jobs_AuthorizationScope_RestrictDepartmentDelete BEFORE DELETE ON Departments
+      WHEN EXISTS (SELECT 1 FROM Jobs WHERE DepartmentId=OLD.Id AND OrganizationId=OLD.OrganizationId)
+      BEGIN SELECT RAISE(ABORT,'A department referenced by a job cannot be deleted.'); END;
+      CREATE TRIGGER IF NOT EXISTS Jobs_AuthorizationScope_RestrictDepartmentKey BEFORE UPDATE OF Id,OrganizationId ON Departments
+      WHEN (NEW.Id<>OLD.Id OR NEW.OrganizationId<>OLD.OrganizationId)
+        AND EXISTS (SELECT 1 FROM Jobs WHERE DepartmentId=OLD.Id AND OrganizationId=OLD.OrganizationId)
+      BEGIN SELECT RAISE(ABORT,'A department referenced by a job cannot be reparented.'); END;`)
+    db.exec('COMMIT')
+  } catch (error) {
+    if (db.inTransaction) db.exec('ROLLBACK')
+    throw error
+  }
 }
 
 function ensureSqliteCompatibilitySchema(db: any): void {
@@ -753,14 +911,18 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UX_RoleAssignments_Active
         Content TEXT NOT NULL
       )`)
       ensureSqliteCompatibilitySchema(_sqliteDb)
+      ensureSqliteAdministrationSchema(_sqliteDb)
       _sqliteDb.exec(schemaSql)
       ensureSqliteAuthorizationAggregateSchema(_sqliteDb)
+      ensureSqliteAdministrationSchema(_sqliteDb)
     } else {
       _sqliteDb.exec(schemaSql)
       ensureSqliteCompatibilitySchema(_sqliteDb)
       ensureSqliteAuthorizationAggregateSchema(_sqliteDb)
+      ensureSqliteAdministrationSchema(_sqliteDb)
     }
   }
 
+  if (!isAzureSql) ensureSqliteJobAuthorizationScopes(_sqliteDb)
   console.log(`[db] Schema migration complete (${isAzureSql ? 'Azure SQL' : 'SQLite'})`)
 }

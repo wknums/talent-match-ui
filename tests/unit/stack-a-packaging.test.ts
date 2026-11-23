@@ -13,6 +13,15 @@ const commonScript = readFileSync(
 )
 
 describe('Stack A packaging', () => {
+  it('ships the shared authority reader and stamps only a public contract version', () => {
+    expect(packageScript).toContain('"administrationContract": "shared-authority-v1"')
+    expect(packageScript).toContain('server/services/directory-administration.js')
+    expect(packageScript).toContain('server/storage/repos/administration-repo.js')
+    expect(packageScript).not.toMatch(/VITE_ENTRA_(?:SYSTEM_ADMIN|RUNTIME_READER|ADMIN_SQL)/)
+    const deploy = readFileSync(resolve('infra/scripts/deploy-stack-a-app.sh'), 'utf8')
+    expect(deploy).toContain('validate_runtime_administration_settings')
+    expect(deploy).toContain('shared-authority-v1')
+  })
   it('maps runtime Entra settings into Vite build settings', () => {
     expect(packageScript).toMatch(
       /VITE_APP_AUTH_MODE="\$\{VITE_APP_AUTH_MODE:-\$\{APP_AUTH_MODE:-simple\}\}"/,

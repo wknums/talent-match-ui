@@ -444,6 +444,8 @@ const mockAPI = {
     title: string
     department: string
     organization: string
+    organizationId?: string
+    departmentId?: string
     postingDate: string
     rubric: RubricCategory[] | RubricEnvelope
     mustHaves: MustHave[]
@@ -522,6 +524,8 @@ const mockAPI = {
     title: string
     department: string
     organization: string
+    organizationId?: string
+    departmentId?: string
     postingDate: string
     rubric: RubricCategory[] | RubricEnvelope
     mustHaves: MustHave[]
@@ -1541,7 +1545,7 @@ export const organizationAdminApi = {
 }
 
 export const configureApiAuthentication = configureAuthenticatedTransport
-export { TalentMatchApiError } from '@/lib/api-real'
+export { TalentMatchApiError, subscribeAuthorizationInvalidation } from '@/lib/api-real'
 
 // Re-export for backwards compatibility
 export { mockAPI }

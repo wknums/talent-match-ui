@@ -18,7 +18,7 @@ export default defineConfig({
     trace: 'retain-on-failure',
     video: 'retain-on-failure',
   },
-  webServer: {
+  webServer: process.env.E2E_STACK_B_ISOLATED === '1' ? undefined : {
     command: 'npm run dev:client -- --host 127.0.0.1 --port 4173',
     url: 'http://127.0.0.1:4173',
     reuseExistingServer: !process.env.CI,

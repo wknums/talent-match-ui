@@ -153,6 +153,10 @@ are available for [Git for Windows](https://git-scm.com/install/windows),
 
 ## Quick Start
 
+The committed environment templates are blank inventories. After copying one,
+populate required inputs only in the untracked copy using
+[CONFIGURATION.md](CONFIGURATION.md); copying a template is not deployment approval.
+
 ```bash
 # Install dependencies and create local configuration
 npm install
@@ -368,9 +372,32 @@ You can override that location for either stack with `SQLITE_DB_PATH`.
 Both stacks support two mutually exclusive modes:
 
 - `APP_AUTH_MODE=simple` provides local username/password authentication for demos, automated tests, and offline development. The .NET server rejects this mode outside Development and Testing.
-- `APP_AUTH_MODE=entra` uses single-tenant Microsoft Entra ID authorization-code flow with PKCE. API access is resolved from persisted application assignments and organization/department memberships rather than relying on token roles alone.
+- `APP_AUTH_MODE=entra` uses single-tenant Microsoft Entra ID authorization-code flow with PKCE. API access combines committed administration configuration, current server Graph evidence and persisted scoped assignments/memberships, never token roles alone.
 
 Entra mode supports `admin`, `organization_admin`, `recruiter`, and `business_panel` roles. Authorization changes use optimistic concurrency, revocation is reflected through authorization-version changes, and mutations produce correlated audit events.
+
+Nonblank `ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID` selects the sole human global Admin
+group; invalid populated input fails closed. Only blank selects the legacy
+`ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID` individual. Enabled direct workforce members
+receive automatic personal context without per-user Admin grants, preserving
+disabled identities, valid defaults and independent scoped access. Global
+capabilities are not restricted to that initial context. All direct membership
+pages and explicit user eligibility must verify; nested/guest/non-user/mixed
+groups fail. Evidence expires ≤5 minutes from collection start; the ≤15-minute
+application revocation bound is not SQL-session termination or custom-API CAE.
+
+Selected server verification identities use approved application
+`GroupMember.Read.All`, `User.Read.All`, `Application.Read.All`; no
+`Directory.Read.All`, writes, ordinary-user or M365 permission expansion.
+Product Admin, SQL bootstrap-as-self, Azure/directory operator rights and
+delegated source consent remain separate.
+
+**Current assurance:** T001–T120 local implementation evidence is preserved;
+T121–T127 add documentation/static verification, not cloud acceptance. Full
+T128 validation has not run after the latest changes. T129 live approval,
+SQL Server/interactive acceptance and 32 operator-fixture browser checks remain
+outstanding; T130–T131 release gates cannot pass before their prerequisites.
+Historical batch test counts overlap; whole-client compilation is not certified.
 
 See [AUTHENTICATION.md](AUTHENTICATION.md) for behavior and [docs/ENTRA_AUTHORIZATION.md](docs/ENTRA_AUTHORIZATION.md) for setup and operator guidance.
 
@@ -412,10 +439,12 @@ for exact per-stack inventories and handoff examples.
 | Stack B enterprise application | Tenant-local service principal for the Stack B registration | Created with the app registration; used for consent and tenant administration |
 | Four protected-API app roles | Coarse directory role signal and administrative assignment target | Values must be exactly `admin`, `organization_admin`, `recruiter`, and `business_panel`; allowed member type is Users/Groups |
 | Optional role security groups | Group users before assigning a protected-API app role | Use direct user membership. Group-based enterprise-app assignment requires the applicable Microsoft Entra license |
-| Bootstrap administrator user | Establishes the first usable application administrator and initial organization/department | Must be an enabled tenant **Member** user, not a guest; identified by `ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID` |
+| Selected system-administration group | Sole human global Admin source and selected SQL administrator in group mode | `ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID`; security-enabled, direct workforce users only, ≥1 enabled member; automatic personal context, no individual Admin record |
+| Legacy bootstrap administrator user | Individual authority only when the group selection is blank | Exact enabled tenant **Member** user in `ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID`, direct Admin binding/bootstrap/context; cannot override group mode |
+| Product runtime Graph readers | Current directory and direct Admin binding evidence | Included managed identities only; approved application `GroupMember.Read.All`, `User.Read.All`, `Application.Read.All`; no source-content access |
 | Stack A user-assigned managed identity | Runtime identity for Stack A | Becomes an Azure SQL contained user; optionally receives the AWReason API application role |
 | Stack B user-assigned managed identity | Runtime identity for Stack B | Becomes an Azure SQL contained user; optionally receives the AWReason API application role |
-| Azure SQL Microsoft Entra administrator | Control-plane and data-plane bootstrap identity for the SQL logical server | Selected with `SQL_AAD_ADMIN_LOGIN` and `SQL_AAD_ADMIN_OBJECT_ID` when this repository creates SQL |
+| Azure SQL Microsoft Entra administrator | One selected server administrator slot, managed or reused | Desired group takes precedence over retained individual SQL inputs; validated ID, not display name, controls selection |
 | AWReason API enterprise application, when enabled | External protected API called by the application workloads | Each managed identity selected by `STACK_TARGET` receives `AWR_API_APP_ROLE_VALUE` (normally `TalentMatch.Access`) when `AWR_AUTH_MODE=entra` |
 
 The SPA registrations are public clients. **Do not create, request, store, or
@@ -435,16 +464,16 @@ specific applications, groups, resource groups, or SQL resources.
 | Azure infrastructure operator | Run Terraform for the resource group, App Service plan/apps, managed identities, SQL, Key Vault, APIM, and networking selected by the profile | Contributor on the deployment resource scope; Network Contributor when creating/configuring network resources, or Reader for supported existing-subnet reuse |
 | SQL control-plane administrator | Select or change the SQL logical server's Microsoft Entra administrator | A role containing `Microsoft.Sql/servers/administrators/write` on that SQL server |
 | SQL data-plane bootstrap operator | Create the `talentmatch` schema and managed-identity database users | The configured SQL Microsoft Entra administrator, or a deliberately delegated database principal with equivalent schema/user/role-management rights |
-| Application bootstrap operator | Create the first TalentMatch Admin assignment and initial organization/department | API enterprise-application owner or application administrator for the Graph assignment, plus SQL bootstrap access |
+| Application bootstrap verifier | Prove fresh SQL/bootstrap as self and each included candidate runtime | Eligible direct group member, or exact selected legacy/rollback individual; personal group-Admin assignment is not required |
 | Release operator | Build ZIP artifacts and deploy them to the existing App Services | Website Contributor on the target apps, or an organization-approved custom equivalent; no directory role is required for code-only ZIP deployment |
 | TalentMatch application administrator | Manage routine organization, department, recruiter, and panel access after bootstrap | The in-application `admin` or scoped `organization_admin` role; no Azure RBAC, SQL permission, or directory role |
 
-The current `seed-entra-admin.sh` safety contract requires the bootstrap
-administrator user to be the same object as the Azure SQL Microsoft Entra
-administrator. In a strictly separated organization, activate the necessary
-rights for that named bootstrap operator only for the bootstrap window, run the
-checks below, and remove the temporary directory/Azure privileges afterward.
-Routine application administration does not require those privileges.
+In group mode, the SQL administrator object is the selected group, while the
+human verifier is an eligible direct member acting as self. Legacy blank-group
+mode requires the exact selected enabled individual and matching SQL designation.
+Runtime application-read consent, directory/operator writes and SQL/network
+access are distinct approvals. Routine scoped application administration needs
+none of those standing operator privileges.
 
 ### Choose Who Owns Entra Provisioning
 
@@ -474,9 +503,10 @@ Use this model when directory and Azure duties are separated:
    approved handoff system.
 3. The infrastructure operator sets `ENTRA_REUSE=TRUE` and supplies all existing
    IDs in the environment profile.
-4. Terraform reads and wires the existing registrations instead of creating or
-   modifying them. The shared apply still manages app-role assignments as
-   described below.
+4. Terraform reads/wires existing registrations; normal administration
+   orchestration also reconciles selected group binding, `ApplicationGroup`
+   object-ID evidence and included assignment-required sign-in gates. Reuse
+   is not a no-write or skip-validation switch.
 5. The Entra/SQL bootstrap operators complete their post-provisioning steps
    after the Azure managed identities and SQL server exist.
 
@@ -505,8 +535,9 @@ ENTRA_BUSINESS_PANEL_APP_ROLE_ID=<business-panel-role-id>
 ```
 
 `ENTRA_REUSE=TRUE` is not a completely directory-read-only deployment mode.
-The shared apply still creates the bootstrap user's app-role assignment on the
-existing protected API enterprise application. If `AWR_AUTH_MODE=entra`, it
+The normal workflow establishes the selected group's binding, or the exact
+legacy individual's binding only in blank-group mode, on the existing protected
+API enterprise application. If `AWR_AUTH_MODE=entra`, it
 also assigns only the selected Azure managed identities to the configured AWReason API app
 role. If optional Terraform-managed role groups are configured directly, it
 creates and assigns those as well. The shared deployment identity must therefore
@@ -573,11 +604,19 @@ delegated consent. Use Privileged Role Administrator only if tenant policy or a
 different, more privileged requested permission requires it. Consent should be
 reviewed again whenever requested permissions change.
 
+Separately, selected server runtime identities need the three Graph
+**application-read** permissions listed above, using the authorized consent
+administrator/process. SPA delegated consent is not that grant.
+`ENTRA_GRANT_RUNTIME_READER_CONSENT` is a live opt-in, not implied by design/code
+approval. Source-connector consent is independent of both.
+
 #### 4. Assign Application Roles
 
-The bootstrap user receives a direct `admin` assignment. Other users should
-normally receive access through app-specific security groups assigned to one of
-the protected API's roles:
+Normal deployment reconciles the selected system group's Admin binding and
+sign-in evidence; do not manually grant its members personal Admin. A direct
+individual Admin binding is used only in blank-group legacy mode. The following
+initial provisioning inventory for ordinary scoped groups is separate from the
+normal migration/replacement procedure:
 
 1. Open **Enterprise applications > \<protected API\> > Users and groups**.
 2. Add the approved user or security group.
@@ -585,10 +624,10 @@ the protected API's roles:
 4. Record the group object ID and app-role ID for the application authorization
    mapping.
 
-The directory assignment alone does not authorize TalentMatch. The application
-also requires an active organization/department assignment in its shared SQL
-authorization model. This fail-closed design prevents an Azure or directory
-administrator from gaining application access accidentally.
+Ordinary directory assignments require matching scoped SQL assignments and valid
+memberships/defaults. Selected system-group Admin instead requires current
+complete eligibility evidence and automatic context, not a personal assignment.
+Azure/SQL ownership and arbitrary direct Admin claims grant no application access.
 
 ### Cross-Team Handoff Record
 
@@ -601,7 +640,8 @@ with a reviewed record containing:
 - Stack A and Stack B display names, application client IDs, and exact redirect
   URIs.
 - All four app-role values and immutable role IDs.
-- Bootstrap administrator user object ID and user principal name.
+- Selected system-group ID/eligibility/licensing and runtime-reader consent
+  status; legacy individual only for deliberate blank-group mode.
 - Optional role-group names and object IDs.
 - Owner names for every app registration, enterprise application, and group.
 - Admin-consent status and approval date for each SPA.
@@ -626,15 +666,22 @@ standing privileges:
    ./infra/scripts/deploy.sh <env-file> <dev|test|prod> plan shared-only
    ```
 
-3. **Infrastructure operator:** after approval, apply shared infrastructure and
-   then the required stack roots. If this operator cannot bootstrap a
-   private/reused SQL database, set `AZ_SQL_BOOTSTRAP_ENABLED=FALSE`.
+3. **Infrastructure operator:** after separate approval, run the same normal
+   deployment `apply` for the supported target. The administration wrapper
+   prepares every included runtime/schema, stages candidate proof, changes the
+   single SQL slot, obtains fresh self-SQL/all-stack receipts, performs fenced
+   CAS and provenance-aware cleanup. Partial state is not ready; follow the
+   [runbook handoff](docs/ENTRA_AUTHORIZATION.md#member-as-self-bootstrap-and-verification).
 4. **Entra administrator:** when `AWR_AUTH_MODE=entra`, verify that both new
    managed identities are assigned `AWR_API_APP_ROLE_VALUE` on the AWReason API
    enterprise application. The shared Terraform apply creates these
    assignments only when its executing identity has permission on that
    enterprise application.
-5. **SQL bootstrap operator:** from a host that can reach SQL, create the
+5. **SQL bootstrap operator:** the wrapper coordinates the human verification
+   checkpoint from a host that can reach SQL. Group members act as self using
+   explicit interactive credentials and schema-qualified `AUTHORIZATION dbo`,
+   without personal SQL/Admin grants. Existing separate **workload** provisioning
+   uses the helper below; it does not prove human replacement readiness. Create the
    managed-identity database users. The supplied helper grants each identity
    `db_datareader`, `db_datawriter`, and `db_ddladmin`:
 
@@ -656,25 +703,26 @@ standing privileges:
    require `[startup] Background database initialization complete.` A successful
    ZIP deployment or health response alone does not prove schema readiness.
    Code-only ZIP deployment does not require Entra application-administrator rights.
-7. **Application bootstrap operator:** shared deployment fills missing generated
+7. **Application bootstrap verifier:** shared deployment fills missing generated
    public IDs/resource coordinates in the selected profile. For an already
    deployed environment, use the
    [profile state-sync command](infra/README.md#generated-deployment-profile-settings)
-   to backfill them without applying resources. In Git Bash, validate and then converge
-   the first administrator assignment:
+   to backfill them without applying resources. In Git Bash, inspect and complete
+   the wrapper's member verification handoff:
 
    ```bash
    export ACTIVE_ENV_FILE="<env-file>"
    export MSYS_NO_PATHCONV=1
 
    ./infra/scripts/seed-entra-admin.sh "$ACTIVE_ENV_FILE" check
-   ./infra/scripts/seed-entra-admin.sh "$ACTIVE_ENV_FILE" apply
-   ./infra/scripts/seed-entra-admin.sh "$ACTIVE_ENV_FILE" apply
-   ./infra/scripts/seed-entra-admin.sh "$ACTIVE_ENV_FILE" check
+   ./infra/scripts/seed-entra-admin.sh "$ACTIVE_ENV_FILE" verify-member --transition-id "$TRANSITION_ID"
    ```
 
-   The repeated `apply` is intentional and proves that the operation is
-   idempotent.
+   First persist application-only candidate receipts from the same actor's
+   registered session on every included API, then prove fresh SQL as self.
+   Standalone group seed `apply` deliberately refuses the unfenced path.
+   Resume normal deployment, refresh expired proof and require post-CAS normal
+   `/api/auth/me` readbacks and completed cleanup before readiness.
 8. **Application administrator:** sign in and perform all subsequent
    organization and department access changes through the application.
 
@@ -688,6 +736,27 @@ The deployment and authorization scripts also perform this check and fail on a
 tenant or subscription mismatch. For group mapping, assignment, revocation,
 failure recovery, and exit codes, follow
 [docs/ENTRA_AUTHORIZATION.md](docs/ENTRA_AUTHORIZATION.md).
+
+### Migration, replacement and recovery
+
+Select the desired group in the active untracked profile and run normal
+plan/approved apply, including for populated/reused SQL. A group rename retains
+its ID; a new ID needs the same verified transition. No per-user Admin seed,
+manual DB/portal repair or resource recreation is needed.
+
+Rerun an interrupted transition with the same selection; the journal reconciles
+actual effects under a new fence. Explicit rollback selects the prior group or
+clears the group and validates the prior individual, even outside the old group.
+Only minimum proven-owned prerequisites may be restored before CAS; they are
+non-authoritative meanwhile. Failed-candidate supersession is atomic/audited/
+fenced, preserves failed history and the committed authority, and requires fresh
+mode-specific SQL/all-stack proof. It is not automatic individual fallback.
+
+Unknown historical grant ownership blocks cleanup until reviewed exact-grant
+tool classification; never guess from names or manually delete SQL/portal grants.
+Preserve independent permissions, scoped access, data/audit, workloads and
+disabled identities. See the runbook for actual phases, classification flags,
+projection diagnostics, revocation limits and safe recovery commands.
 
 ## Additional Documentation
 

@@ -7,6 +7,7 @@ export interface OrganizationAdminActor {
   globalAdmin: boolean
   organizationAdminIds: string[]
   correlationId: string
+  administrationProof?: AdministrationActorProof
 }
 
 export interface OrganizationAdminDepartment {
@@ -67,6 +68,7 @@ export interface GrantOrganizationRoleRequest {
 }
 
 export interface OrganizationAdminRepository {
+  readonly auditsMutationsAtomically?: boolean
   listOrganizations(actor: OrganizationAdminActor): Promise<OrganizationAdminOrganization[]>
   createOrganization(actor: OrganizationAdminActor, request: CreateOrganizationRequest): Promise<OrganizationAdminOrganization>
   createDepartment(actor: OrganizationAdminActor, organizationId: string, request: CreateDepartmentRequest): Promise<OrganizationAdminDepartment>
@@ -148,6 +150,9 @@ export class OrganizationAdminService {
     }, async () => {
       this.requireOrganizationAuthority(actor, organizationId)
       this.requireUuid(departmentId, 'Department ID')
+      if (request && Object.prototype.hasOwnProperty.call(request, 'organizationId')) {
+        throw new OrganizationAdminError('invalid_scope', 'Department reparenting is not supported.', 400)
+      }
       if (!request || (request.name === undefined && request.status === undefined)) {
         throw new OrganizationAdminError('invalid_scope', 'At least one department change is required.', 400)
       }
@@ -250,7 +255,7 @@ export class OrganizationAdminService {
   ): Promise<T> {
     try {
       const { result, entityId } = await operation()
-      if (this.audit) {
+      if (this.audit && !this.repository.auditsMutationsAtomically) {
         await this.audit.record(actor, action, entityType, entityId || initialEntityId, {
           ...details,
           result: 'succeeded',
@@ -275,6 +280,8 @@ export class OrganizationAdminService {
   private mapRepositoryError(error: unknown): OrganizationAdminError {
     if (error instanceof OrganizationAdminError) return error
     const value = error as { code?: string, message?: string }
+    if (value?.code === 'forbidden') return new OrganizationAdminError('forbidden', 'The actor does not have authority for this organization.', 403)
+    if (value?.code === 'invalid_scope') return new OrganizationAdminError('invalid_scope', 'The requested organization scope is invalid.', 400)
     if (value?.code === 'not_found') return new OrganizationAdminError('not_found', value.message ?? 'The requested resource was not found.', 404)
     if (value?.code === 'conflict' || value?.code === 'SQLITE_CONSTRAINT' || value?.code === 'EREQUEST') {
       return new OrganizationAdminError('conflict', value.message ?? 'The requested change conflicts with current organization state.', 409)
@@ -311,3 +318,4 @@ export class OrganizationAdminService {
     }
   }
 }
+import type { AdministrationActorProof } from './entra-access-management.js'

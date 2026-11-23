@@ -32,6 +32,20 @@ terraform() {
 }
 export -f az terraform
 
+# Entra plans now delegate to the coordinator before the legacy Terraform path.
+# Seal that process boundary too: never consult an ambient Azure CLI context.
+node() {
+  if [[ "${1:-}" == *reconcile-entra-administration.mjs ]]; then
+    [[ "${2:-}" == preflight ]] || { echo "Unexpected coordinator fixture operation" >&2; return 99; }
+    printf 'administration|%s|%s|%s|%s\n' "$STACK_TARGET" "$APP_AUTH_MODE" \
+      "${APP_NAME_STACK_A_INFIX:-node}" "${APP_NAME_STACK_B_INFIX:-blazor}" >> "$STACK_SELECTION_CAPTURE"
+    printf '{"productionReady":false,"applicationIncomplete":["fixture_pending"]}\n'
+  else
+    command node "$@"
+  fi
+}
+export -f node
+
 write_profile() {
   cat > "$profile" <<EOF
 AZURE_TENANT_ID=test-tenant
@@ -80,15 +94,21 @@ for stack in a b; do
     write_profile stack-b "" client-b "" https://stack-b.example.com/
   fi
   bash "$SCRIPT_DIR/../deploy.sh" "$profile" test plan "stack-$stack" > "$log" 2>&1 || { cat "$log" >&2; exit 1; }
-  grep -Fxq "shared|stack-$stack|entra|node|blazor" "$STACK_SELECTION_CAPTURE"
-  grep -Fxq "stack-$stack|stack-$stack|entra|node|blazor" "$STACK_SELECTION_CAPTURE"
-  [[ "$(wc -l < "$STACK_SELECTION_CAPTURE" | tr -d '[:space:]')" == 2 ]]
+  grep -Fxq "administration|stack-$stack|entra|node|blazor" "$STACK_SELECTION_CAPTURE"
+  [[ "$(wc -l < "$STACK_SELECTION_CAPTURE" | tr -d '[:space:]')" == 1 ]]
 
   printf '\nAPP_NAME_STACK_A_INFIX=customer-api\nAPP_NAME_STACK_B_INFIX=customer-ui\n' >> "$profile"
   : > "$STACK_SELECTION_CAPTURE"
   bash "$SCRIPT_DIR/../deploy.sh" "$profile" test plan "stack-$stack" > "$log" 2>&1 || { cat "$log" >&2; exit 1; }
-  grep -Fxq "shared|stack-$stack|entra|customer-api|customer-ui" "$STACK_SELECTION_CAPTURE"
-  grep -Fxq "stack-$stack|stack-$stack|entra|customer-api|customer-ui" "$STACK_SELECTION_CAPTURE"
+  grep -Fxq "administration|stack-$stack|entra|customer-api|customer-ui" "$STACK_SELECTION_CAPTURE"
+  [[ "$(wc -l < "$STACK_SELECTION_CAPTURE" | tr -d '[:space:]')" == 1 ]]
+
+  # Preserve the original root/infix assertions for the retained simple path.
+  printf '\nAPP_AUTH_MODE=simple\n' >> "$profile"
+  : > "$STACK_SELECTION_CAPTURE"
+  bash "$SCRIPT_DIR/../deploy.sh" "$profile" test plan "stack-$stack" > "$log" 2>&1 || { cat "$log" >&2; exit 1; }
+  grep -Fxq "shared|stack-$stack|simple|customer-api|customer-ui" "$STACK_SELECTION_CAPTURE"
+  grep -Fxq "stack-$stack|stack-$stack|simple|customer-api|customer-ui" "$STACK_SELECTION_CAPTURE"
   [[ "$(wc -l < "$STACK_SELECTION_CAPTURE" | tr -d '[:space:]')" == 2 ]]
 
   : > "$STACK_SELECTION_CAPTURE"

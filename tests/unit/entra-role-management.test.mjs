@@ -65,6 +65,7 @@ function createCliFixture(options = {}) {
     `ENTRA_RECRUITER_APP_ROLE_ID=${RECRUITER_ROLE_ID}`,
     'ENTRA_BUSINESS_PANEL_APP_ROLE_ID=dddddddd-dddd-dddd-dddd-dddddddddddd',
     'OPERATOR_TEST_SECRET=must-not-appear',
+    `ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID=${options.systemGroupId ?? ''}`,
     '',
   ].join('\n'))
 
@@ -78,8 +79,10 @@ elif [[ "$*" == *"account get-access-token"* ]]; then
   printf 'mock-sql-access-token\\r\\n'
 elif [[ "$*" == *"ad group show"* ]]; then
   printf '{"id":"%s","securityEnabled":%s,"groupTypes":[]}\\r\\n' "$MOCK_GROUP_ID" "$MOCK_GROUP_SECURITY_ENABLED"
+elif [[ "$*" == *"/users/"*"\\$select=id,accountEnabled,userType,userPrincipalName,displayName,mail"* ]]; then
+  printf '%s\\r\\n' "$MOCK_USER_JSON"
 elif [[ "$*" == *"ad user show"* ]]; then
-  printf '{"id":"%s","accountEnabled":true,"userType":"Member","userPrincipalName":"operator.user@example.test","displayName":"Operator User","mail":"operator.user@example.test"}\\r\\n' "$MOCK_USER_ID"
+  printf '{"id":"%s","userPrincipalName":"operator.user@example.test","displayName":"Operator User"}\\r\\n' "$MOCK_USER_ID"
 elif [[ "$*" == *"ad sp show"* ]]; then
   printf '{"id":"%s","value":"recruiter","isEnabled":true}\\r\\n' "$MOCK_ROLE_ID"
 elif [[ "$*" == *"appRoleAssignedTo"* ]]; then
@@ -116,7 +119,8 @@ const values = {
     mappingId: process.env.MOCK_MAPPING_ID,
     tenantId: process.env.MOCK_TENANT_ID,
     groupObjectId: process.env.MOCK_GROUP_ID,
-    role: 'recruiter',
+    role: process.env.MOCK_MAPPING_ROLE,
+    committedMode: process.env.MOCK_COMMITTED_MODE,
     organizationId: process.env.MOCK_ORGANIZATION_ID,
     departmentId: process.env.MOCK_DEPARTMENT_ID,
     enabled: true,
@@ -144,6 +148,7 @@ const values = {
     groupObjectId: process.env.MOCK_GROUP_ID,
     activeGroupDependencyCount: 0,
     sqlRevoked: true,
+    isSystemAdministrationGroup: process.env.MOCK_SYSTEM_GROUP === 'true',
   },
   'check-revoke': { operation, assignmentId: process.env.MOCK_ASSIGNMENT_ID, sqlRevoked: true },
 }
@@ -174,6 +179,12 @@ process.stdout.write(JSON.stringify(values[operation]) + '\\n')
       MOCK_ORGANIZATION_ID: ORGANIZATION_ID,
       MOCK_DEPARTMENT_ID: DEPARTMENT_ID,
       MOCK_USER_ID: USER_ID,
+      MOCK_USER_JSON: JSON.stringify({ id: USER_ID, accountEnabled: true, userType: 'Member',
+        userPrincipalName: 'operator.user@example.test', displayName: 'Operator User', mail: 'operator.user@example.test',
+        ...options.userOverrides }),
+      MOCK_MAPPING_ROLE: options.mappingRole ?? 'recruiter',
+      MOCK_COMMITTED_MODE: options.committedMode ?? 'individual',
+      MOCK_SYSTEM_GROUP: String(options.systemGroup ?? false),
       MOCK_MAPPING_ID: MAPPING_ID,
       MOCK_ASSIGNMENT_ID: ASSIGNMENT_ID,
     },
@@ -183,9 +194,9 @@ process.stdout.write(JSON.stringify(values[operation]) + '\\n')
 function runCli(args, options = {}) {
   const fixture = createCliFixture(options)
   const result = spawnSync(
-    'bash',
+    process.platform === 'win32' ? 'C:/Program Files/Git/bin/bash.exe' : 'bash',
     [resolve('infra/scripts/manage-entra-role.sh'), fixture.environmentFile, ...args],
-    { cwd: process.cwd(), encoding: 'utf8', env: fixture.env },
+    { cwd: process.cwd(), encoding: 'utf8', env: fixture.env, timeout: 120_000 },
   )
 
   const commands = readFileSync(fixture.commandLog, 'utf8')
@@ -196,6 +207,39 @@ function runCli(args, options = {}) {
 
   return { ...result, commands, summary: summaries.at(-1) }
 }
+
+describe('role helper authority and eligibility boundaries', () => {
+  it('uses the fixed user projection and rejects null/disabled/guest/non-user eligibility without writes', () => {
+    for (const userOverrides of [
+      { accountEnabled: null }, { accountEnabled: false }, { userType: null },
+      { userType: 'Guest' }, { '@odata.type': '#microsoft.graph.group' },
+    ]) {
+      const result = runCli(['check','--user-object-id',USER_ID], { userOverrides })
+      assert.equal(result.status, 4)
+      assert.match(result.commands, /\$select=id,accountEnabled,userType,userPrincipalName,displayName,mail/)
+      assert.doesNotMatch(result.commands, /ad user show|--method post|--method delete|data (assign|revoke|map-group)/)
+    }
+  })
+
+  it('blocks desired/committed second global sources before any Graph membership write', () => {
+    const mapped = runCli(['map-group','--group-object-id',GROUP_ID,'--role','admin'], { systemGroupId: GROUP_ID })
+    assert.equal(mapped.status,4)
+    assert.doesNotMatch(mapped.commands,/--method post|data map-group/)
+    const assigned = runCli(['assign','--user-object-id',USER_ID,'--mapping-id',MAPPING_ID,
+      '--default-department-id',DEPARTMENT_ID], { mappingRole:'admin',committedMode:'group' })
+    assert.equal(assigned.status,4)
+    assert.doesNotMatch(assigned.commands,/--method post|data assign/)
+    for (const operation of ['assign','map-group']) assert.match(buildRoleManagementSql(operation),/Committed group mode forbids/)
+  })
+
+  it('targeted SQL revocation never removes current system-administration group membership', () => {
+    const result = runCli(['revoke','--user-object-id',USER_ID,'--assignment-id',ASSIGNMENT_ID], { systemGroup:true })
+    assert.equal(result.status,0,result.stderr)
+    assert.equal(result.summary.groupMembershipRemoved,false)
+    assert.doesNotMatch(result.commands,/--method delete/)
+    assert.match(result.commands,/data revoke/)
+  })
+})
 
 describe('Entra role-management SQL', () => {
   it('enforces exact role scope rules and explicit defaults', () => {

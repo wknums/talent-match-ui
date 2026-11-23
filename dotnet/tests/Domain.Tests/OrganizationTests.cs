@@ -7,6 +7,16 @@ namespace TalentMatch.Domain.Tests;
 public sealed class OrganizationTests
 {
     [Fact]
+    public void ActiveMembership_DefaultFromAnotherUser_IsInvalid()
+    {
+        var organization = CreateOrganization("organization-a");
+        var department = CreateDepartment("department-a", organization);
+        var foreignDefault = CreateDepartmentMembership(CreateUser("other-user"), organization, department);
+        Validate(CreateOrganizationMembership(CreateUser("user-a"), organization, foreignDefault))
+            .Should().NotBeEmpty("a default never transfers authority or membership from another user");
+    }
+
+    [Fact]
     public void NewOrganization_WithoutFirstActiveDepartment_IsInvalid()
     {
         var organization = CreateOrganization("organization-a");

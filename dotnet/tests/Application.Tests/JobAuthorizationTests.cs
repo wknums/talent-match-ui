@@ -22,6 +22,25 @@ public class JobAuthorizationTests
     private readonly Mock<ICurrentUserService> _currentUser = new();
 
     [Fact]
+    public async Task ComputedAdmin_WithoutScopedAuthorizations_CanReadForeignValidJob()
+    {
+        ConfigureCurrentUser("admin", OrganizationId, DepartmentId);
+        _currentUser.SetupGet(service => service.IsAdmin).Returns(true);
+        _jobRepository.Setup(repository => repository.GetByIdAsync("foreign", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(CreateJob("foreign", OtherOrganizationId, OtherDepartmentId));
+        var organizations = new Mock<IOrganizationRepository>();
+        organizations.Setup(repository => repository.GetDepartmentAsync(
+                OtherOrganizationId, OtherDepartmentId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Department { Id = OtherDepartmentId, OrganizationId = OtherOrganizationId, Status = "active" });
+        organizations.Setup(repository => repository.GetByIdAsync(
+                OtherOrganizationId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Organization { Id = OtherOrganizationId, Status = "active" });
+        var handler = new GetJobDetailQueryHandler(_jobRepository.Object, _currentUser.Object, organizations.Object);
+        var result = await handler.Handle(new GetJobDetailQuery("foreign"), CancellationToken.None);
+        result.Should().NotBeNull();
+    }
+
+    [Fact]
     public async Task Create_WithoutNormalizedOrganizationAndDepartment_RejectsJob()
     {
         ConfigureCurrentUser("recruiter", OrganizationId, DepartmentId);

@@ -187,6 +187,118 @@ public class GeneratePromptCommandTests
         categoryNames.Should().NotContain("Legacy V1");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Handle_AfterApprovedItemizedEdit_UsesCurrentItemsInsteadOfExtractionSnapshots(bool useLlm)
+    {
+        var job = BuildJobWithApprovedConfig(
+            """[{"name":"Original rubric","weight":1,"description":"Original requirement"}]""",
+            "[]",
+            "[]");
+        var editedConfig = new JobConfigVersion
+        {
+            VersionNumber = 2,
+            RubricApprovalStatus = "approved",
+            RubricJson = """
+            {
+              "schemaVersion": "rubric-v2",
+              "categories": [
+                { "id": "delivery", "name": "Delivery", "weight": 0.4, "description": "Removed responsibility", "order": 1 },
+                { "id": "technical", "name": "Technical", "weight": 0.6, "description": "Original requirement", "order": 0 }
+              ],
+              "items": [
+                { "id": "responsibility", "categoryId": "technical", "text": "Lead incident response", "requirementType": "responsibility", "order": 2, "sourceText": "Removed responsibility" },
+                { "id": "other", "categoryId": "technical", "text": "Support distributed teams", "requirementType": "other", "order": 3 },
+                { "id": "desired", "categoryId": "technical", "text": "Kubernetes certification", "requirementType": "desired", "order": 1, "sourceText": "Outdated certification" },
+                { "id": "must", "categoryId": "technical", "text": "Expert PostgreSQL", "requirementType": "must_have", "order": 0, "sourceText": "Original requirement" },
+                { "id": "experience", "categoryId": "delivery", "text": "Five years delivering services", "requirementType": "experience", "order": 0 }
+              ]
+            }
+            """,
+            MustHavesJson = """[{"criterion":"Original requirement","description":"Original requirement"}]""",
+            DesiredCriteriaJson = """[{"qualification":"Outdated certification","description":"Outdated certification"}]"""
+        };
+        var draftConfig = new JobConfigVersion
+        {
+            VersionNumber = 3,
+            RubricApprovalStatus = "draft",
+            RubricJson = """[{"name":"Unapproved category","weight":1,"description":"Unapproved requirement"}]"""
+        };
+        job.ConfigVersions = [draftConfig, editedConfig, job.ConfigVersions.Single()];
+        job.CurrentConfigVersionId = draftConfig.Id;
+
+        string? capturedContext = null;
+        var llm = new Mock<ILlmProxyService>();
+        llm.Setup(service => service.SendPromptAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<ScoringProfile>(), It.IsAny<CancellationToken>()))
+            .Callback<string, string, ScoringProfile, CancellationToken>((_, context, _, _) => capturedContext = context)
+            .ReturnsAsync("Generated prompt");
+        _jobRepoMock.Setup(repo => repo.GetByIdAsync(job.Id, It.IsAny<CancellationToken>())).ReturnsAsync(job);
+        _promptRepoMock.Setup(repo => repo.GetByJobIdAsync(job.Id, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        _promptRepoMock.Setup(repo => repo.AddAsync(It.IsAny<ScoringPrompt>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        var handler = new GeneratePromptCommandHandler(
+            _promptRepoMock.Object, _jobRepoMock.Object, useLlm ? llm.Object : null);
+
+        var result = await handler.Handle(new GeneratePromptCommand(job.Id, "author-1"), CancellationToken.None);
+
+        using var template = JsonDocument.Parse(ExtractTemplateJson(result.PromptText));
+        var categories = template.RootElement.GetProperty("category_scores");
+        categories.EnumerateArray().Select(category => category.GetProperty("name").GetString())
+            .Should().Equal("Technical", "Delivery");
+        categories[0].GetProperty("weight").GetDouble().Should().Be(0.6);
+        categories[0].GetProperty("description").GetString().Should().Be(
+            "Expert PostgreSQL; Kubernetes certification; Lead incident response; Support distributed teams");
+        categories[1].GetProperty("description").GetString().Should().Be("Five years delivering services");
+        template.RootElement.GetProperty("must_have_requirements").GetProperty("details").GetProperty("entries")
+            .EnumerateArray().Select(entry => entry.GetProperty("criterion").GetString())
+            .Should().BeEquivalentTo("Expert PostgreSQL", "Five years delivering services");
+        template.RootElement.GetProperty("desired_criteria")[0].GetProperty("qualification").GetString()
+            .Should().Be("Kubernetes certification");
+        result.PromptText.Should().NotContain("Original requirement").And.NotContain("Removed responsibility")
+            .And.NotContain("Outdated certification").And.NotContain("Unapproved");
+        if (useLlm)
+        {
+            capturedContext.Should().NotBeNull();
+            capturedContext.Should().Contain("Lead incident response").And.Contain("Expert PostgreSQL")
+                .And.Contain("Support distributed teams").And.NotContain("Original requirement")
+                .And.NotContain("Removed responsibility").And.NotContain("Outdated certification")
+                .And.NotContain("Unapproved");
+        }
+    }
+
+    [Fact]
+    public async Task Handle_ApprovedItemizedRubricWithAllItemsRemoved_DoesNotRestoreOldRequirements()
+    {
+        var job = BuildJobWithApprovedConfig(
+            """
+            {
+              "schemaVersion": "rubric-v2",
+              "categories": [
+                { "id": "technical", "name": "Technical", "weight": 1, "description": "Deleted requirement", "order": 0 }
+              ],
+              "items": []
+            }
+            """,
+            """[{"criterion":"Deleted requirement","description":"Deleted requirement"}]""",
+            """[{"qualification":"Deleted qualification","description":"Deleted qualification"}]""");
+        _jobRepoMock.Setup(repo => repo.GetByIdAsync(job.Id, It.IsAny<CancellationToken>())).ReturnsAsync(job);
+        _promptRepoMock.Setup(repo => repo.GetByJobIdAsync(job.Id, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        _promptRepoMock.Setup(repo => repo.AddAsync(It.IsAny<ScoringPrompt>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        var handler = new GeneratePromptCommandHandler(_promptRepoMock.Object, _jobRepoMock.Object);
+
+        var result = await handler.Handle(new GeneratePromptCommand(job.Id, "author-1"), CancellationToken.None);
+
+        result.PromptText.Should().NotContain("Deleted requirement").And.NotContain("Deleted qualification");
+        using var template = JsonDocument.Parse(ExtractTemplateJson(result.PromptText));
+        template.RootElement.GetProperty("category_scores")[0].GetProperty("description").GetString().Should().BeEmpty();
+        template.RootElement.GetProperty("must_have_requirements").GetProperty("details").GetProperty("entries")
+            .GetArrayLength().Should().Be(0);
+        template.RootElement.GetProperty("desired_criteria").GetArrayLength().Should().Be(0);
+    }
+
     [Fact]
     public async Task Handle_LlmGeneratedPrompt_StillAppendsStableOutputContract()
     {

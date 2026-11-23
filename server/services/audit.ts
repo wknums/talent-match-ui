@@ -9,6 +9,8 @@ export type AuthorizationAuditAction =
   | 'auth.assignment.activated' | 'auth.assignment.revoked'
   | 'auth.membership.activated' | 'auth.membership.revoked'
   | 'auth.group_mapping.updated' | 'auth.scope.denied' | 'auth.scope.unmapped'
+  | 'auth.admin.group.denied' | 'auth.admin.context.provisioned' | 'auth.admin.configuration.changed'
+  | 'auth.admin.transition.checkpoint' | 'auth.admin.transition.failed' | 'auth.admin.authority.retired' | 'auth.admin.recovery'
 
 export interface AuthorizationAuditDetails {
   subjectObjectId?: string
@@ -19,6 +21,10 @@ export interface AuthorizationAuditDetails {
   source?: string
   result: 'succeeded' | 'denied' | 'revoked' | 'partial' | 'pending'
   reasonCode?: string
+  principalObjectId?: string
+  targetKey?: string
+  authorityVersion?: number
+  phase?: string
 }
 
 const forbiddenAuditKeys = new Set([
@@ -33,6 +39,10 @@ const forbiddenAuditKeys = new Set([
   'filebytes',
   'secret',
   'credentials',
+  'rawclaims',
+  'directmemberobjectids',
+  'eligibleuserobjectids',
+  'roster',
 ])
 
 function assertSafeDetails(details: Record<string, unknown>): void {

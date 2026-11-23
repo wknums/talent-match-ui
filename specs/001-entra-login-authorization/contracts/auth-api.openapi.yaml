@@ -1,8 +1,13 @@
 openapi: 3.1.0
 info:
   title: TalentMatch Authentication API
-  version: 1.0.0
-  description: Equivalent authentication and authorization-context contract for Stack A and Stack B.
+  version: 1.2.0
+  description: >-
+    Target contract refreshed 2026-10-30 for both stacks. Group-mode Admin is derived
+    from fresh enabled direct workforce membership in the committed configured group,
+    not personal Admin assignments or token roles. Required personal context is
+    provisioned automatically without reactivating a disabled application identity.
+    All production operations recheck committed authority and local disablement.
 servers:
   - url: /
 paths:
@@ -15,7 +20,7 @@ paths:
             - access_as_user
       responses:
         "200":
-          description: Token, application assignment, and business scope agree.
+          description: Valid token and current group-derived global or independent scoped authority; required personal context has converged.
           headers:
             X-Correlation-ID:
               $ref: "#/components/headers/CorrelationId"
@@ -37,6 +42,75 @@ paths:
           headers:
             X-Correlation-ID:
               $ref: "#/components/headers/CorrelationId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthError"
+  /api/auth/admin-transition/verify:
+    post:
+      operationId: verifyCandidateAdministration
+      summary: Verify candidate group or individual administration without granting production authority
+      description: >-
+        Token-only authentication precedes this narrowly scoped verification use case;
+        do not require a pre-existing personal role/profile or let this endpoint bypass
+        production authorization middleware for any other route. The pending transition,
+        candidate version and enabled application identity are server validated. Resolve
+        mode and principal only from the pending candidate, never the request. Group
+        candidates require complete fresh eligible direct-member proof for that group.
+        Explicit individual candidates require the exact configured enabled workforce
+        user, current directory eligibility, a valid candidate-bound active bootstrap
+        assignment, an enabled direct Admin app-role assignment and the admin role claim;
+        direct binding is read through complete configured resource appRoleAssignedTo
+        pages using the approved runtime application Application.Read.All permission,
+        matching user principal ID/type, resource ID and enabled Admin role definition.
+        Assignment replication delays are handled conservatively with bounded evidence;
+        membership in the current or prior group is not required. Run the same global
+        resolver/capability projection against the candidate configuration and converge
+        required personal context atomically. Restored individual prerequisites cannot
+        authorize production while group mode remains committed. Persist only an
+        application verification receipt, never commit authority here or fall back on
+        group-proof failure. The operator separately verifies matching SQL administration
+        and bootstrap as self; client-supplied SQL result booleans are not accepted.
+        No business data or group member roster is returned.
+      security:
+        - entraBearer:
+            - access_as_user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CandidateVerificationRequest"
+      responses:
+        "201":
+          description: Candidate-bound application receipt persisted; production authority is unchanged.
+          headers:
+            X-Correlation-ID:
+              $ref: "#/components/headers/CorrelationId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CandidateVerificationReceipt"
+        "400":
+          description: Invalid request shape.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthError"
+        "401":
+          description: Invalid or absent delegated product API token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthError"
+        "403":
+          description: Mode-specific candidate proof unavailable or invalid, selected individual or member ineligible, or application identity disabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthError"
+        "409":
+          description: Transition is not pending or candidate/runtime version no longer matches.
           content:
             application/json:
               schema:
@@ -122,6 +196,40 @@ components:
     AuthorizationContext:
       type: object
       additionalProperties: false
+      allOf:
+        - if:
+            properties:
+              globalRole:
+                const: admin
+          then:
+            properties:
+              adminEntitlement:
+                $ref: "#/components/schemas/AdminEntitlement"
+          else:
+            properties:
+              adminEntitlement:
+                type: "null"
+        - if:
+            properties:
+              administrationMode:
+                const: group
+              globalRole:
+                const: admin
+          then:
+            properties:
+              adminEntitlement:
+                properties:
+                  source:
+                    const: system_group
+              authorizations:
+                contains:
+                  type: object
+                  required: [role, assignmentSource]
+                  properties:
+                    role:
+                      const: admin
+                    assignmentSource:
+                      const: system_group
       required:
         - userId
         - tenantId
@@ -129,6 +237,9 @@ components:
         - username
         - fullName
         - globalRole
+        - administrationMode
+        - authorityVersion
+        - adminEntitlement
         - authorizationVersion
         - memberships
         - authorizations
@@ -158,6 +269,19 @@ components:
             - type: string
               const: admin
             - type: "null"
+          description: Group mode requires current selected-group proof; no token role or old personal Admin row can supply this value.
+        administrationMode:
+          type: string
+          enum: [group, individual]
+          description: Committed mode, not an unverified desired environment selection.
+        authorityVersion:
+          type: integer
+          minimum: 0
+          description: Shared configuration generation rechecked on protected requests.
+        adminEntitlement:
+          oneOf:
+            - $ref: "#/components/schemas/AdminEntitlement"
+            - type: "null"
         authorizationVersion:
           type: integer
           minimum: 0
@@ -170,6 +294,7 @@ components:
         authorizations:
           type: array
           minItems: 1
+          description: Includes a computed global system_group authorization when eligible; it does not require a personal SQL assignment.
           items:
             $ref: "#/components/schemas/ScopedAuthorization"
         tokenIssuedAt:
@@ -178,6 +303,89 @@ components:
         refreshRequiredAt:
           type: string
           format: date-time
+          description: Earliest token freshness boundary or directory evidence expiry; never sliding or extended on error.
+    AdminEntitlement:
+      type: object
+      additionalProperties: false
+      required: [source, evaluatedAt, validUntil]
+      properties:
+        source:
+          type: string
+          enum: [system_group, legacy_individual]
+        evaluatedAt:
+          type: string
+          format: date-time
+        validUntil:
+          type: string
+          format: date-time
+          description: Directory evidence expires at most five minutes after collection starts; not a SQL-session lifetime guarantee.
+    CandidateVerificationRequest:
+      type: object
+      additionalProperties: false
+      description: Mode, principal and actor are server-derived; client authority selection and SQL-proof fields are forbidden.
+      required: [transitionId, candidateVersion]
+      properties:
+        transitionId:
+          type: string
+          format: uuid
+        candidateVersion:
+          type: integer
+          minimum: 1
+    CandidateVerificationReceipt:
+      type: object
+      additionalProperties: false
+      description: >-
+        Application-only receipt bound to the pending candidate's mode, principal and
+        version. Group and individual proofs are not interchangeable; SQL verification
+        is recorded separately by the operator. Promotion revalidates the selected
+        mode's proof and leaves committed authority unchanged until fenced CAS.
+      required:
+        - receiptId
+        - transitionId
+        - candidateVersion
+        - memberObjectId
+        - stack
+        - runtimeVersion
+        - capabilityInventoryVersion
+        - verifiedAt
+        - expiresAt
+        - productionAuthorityGranted
+        - correlationId
+      properties:
+        receiptId:
+          type: string
+          format: uuid
+        transitionId:
+          type: string
+          format: uuid
+        candidateVersion:
+          type: integer
+          minimum: 1
+        memberObjectId:
+          type: string
+          format: uuid
+          description: Interactive verifier from the caller token and current mode-specific directory proof; either an eligible direct group member or the exact selected individual, never request data.
+        stack:
+          type: string
+          enum: [stack-a, stack-b]
+        runtimeVersion:
+          type: string
+        capabilityInventoryVersion:
+          type: string
+          description: Identifies the complete Admin capability projection evaluated by this runtime.
+        verifiedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+          description: No later than the underlying directory proof expiry; promotion revalidates proof.
+        productionAuthorityGranted:
+          type: boolean
+          const: false
+        correlationId:
+          type: string
+          format: uuid
     ApplicationRole:
       type: string
       enum:
@@ -223,6 +431,19 @@ components:
     ScopedAuthorization:
       type: object
       additionalProperties: false
+      allOf:
+        - if:
+            properties:
+              assignmentSource:
+                const: system_group
+          then:
+            properties:
+              role:
+                const: admin
+              organizationId:
+                type: "null"
+              departmentId:
+                type: "null"
       required:
         - role
         - roleLabel
@@ -255,6 +476,7 @@ components:
             - group
             - delegated
             - bootstrap
+            - system_group
     NavigationAuditRequest:
       type: object
       additionalProperties: false
@@ -325,6 +547,10 @@ components:
             - identity_disabled
             - invalid_navigation_action
             - navigation_audit_unavailable
+            - admin_configuration_invalid
+            - admin_group_invalid
+            - group_evidence_unavailable
+            - administration_transition_conflict
         message:
           type: string
           description: Safe user-facing next action without internal identity details.

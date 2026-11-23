@@ -569,7 +569,7 @@ export function JobDetailView({ jobId, onBack, onApplicationClick, onUploadAppli
         <DraggableDialogBody className="px-6 pb-6">
           <PromptManagement
             jobId={jobId}
-            hasApprovedRubric={job.currentVersion.rubricApprovalStatus === 'approved'}
+            hasApprovedRubric={job.hasApprovedRubric ?? (job.currentVersion.rubricApprovalStatus === 'approved')}
             onPromptStatusChange={() => loadData()}
             onStartManualReview={onStartManualReview}
           />

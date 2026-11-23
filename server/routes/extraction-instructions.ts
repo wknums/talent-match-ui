@@ -9,7 +9,7 @@ import { jobSpecExtractionService } from '../services/job-spec-extraction.js'
 import { resolveSupportedReasoningProfile } from '../services/reasoning-models.js'
 
 function isAdmin(req: AuthenticatedRequest) {
-  return req.authorizationContext?.globalRole === 'admin' || req.user?.role === 'admin'
+  return req.authorizationContext ? req.authorizationContext.globalRole === 'admin' : req.user?.role === 'admin'
 }
 
 function sendForbidden(req: AuthenticatedRequest, res: import('express').Response) {

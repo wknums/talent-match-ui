@@ -66,3 +66,14 @@ output "source_connector_federated_credential_ids" {
   description = "Federated credential IDs created on the source connector, keyed by identity name"
   value       = { for name, credential in azuread_application_federated_identity_credential.source_connector : name => credential.credential_id }
 }
+output "system_admin_group_object_id" {
+  value = var.system_admin_group_object_id
+}
+
+output "runtime_verification_principal_ids" {
+  value = var.runtime_verification_principal_ids
+}
+
+output "administration_stage" {
+  value = var.administration_stage
+}

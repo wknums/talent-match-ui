@@ -1,8 +1,16 @@
 openapi: 3.1.0
 info:
   title: TalentMatch Organization Administration API
-  version: 1.1.0
-  description: Equivalent organization-scoped administration contract for Stack A and Stack B.
+  version: 1.2.0
+  description: >-
+    Equivalent organization-scoped contract for both stacks, refreshed 2026-10-30.
+    Fresh selected-group global Admin has all application-wide capabilities without
+    an additional scoped role. These endpoints never grant/revoke global authority,
+    change the configured group, or edit directory membership. Eligible system-group
+    members receive personal context automatically through authorization; ordinary
+    users still require a prior validated pending profile and transactional onboarding.
+    All mutations re-evaluate committed authority, current proof, application
+    disablement and optimistic versions; preserve unrelated scopes and valid defaults.
 servers:
   - url: /
 security:
@@ -160,7 +168,7 @@ paths:
     get:
       operationId: listEntraAccessUsers
       summary: Search tenant-verified Entra profiles visible to the administrator
-      description: Application Admins see all profiles. Organization Admins see only profiles with access in organizations they administer.
+      description: Global Admins, including verified system-group members, see all profiles. Organization Admins see only profiles with access in organizations they administer. A directory group membership roster is not returned.
       parameters:
         - name: search
           in: query
@@ -220,7 +228,7 @@ paths:
     patch:
       operationId: updateEntraAccessUser
       summary: Update presentation details or global application activation
-      description: Requires application-wide Admin. Immutable tenant/object identifiers cannot be changed.
+      description: Requires current global Admin, including verified system-group members. Immutable identifiers cannot change. Only this explicitly authorized audited activation operation may reactivate a disabled application identity; automatic profile/context upsert never does.
       parameters:
         - $ref: "#/components/parameters/ObjectId"
       requestBody:
@@ -248,7 +256,7 @@ paths:
     put:
       operationId: putEntraOrganizationAccess
       summary: Onboard, reactivate, replace, or revoke one organization access aggregate
-      description: Converges membership, active departments, explicit default, and delegated roles in one transaction. Global Admin and unrelated organization scopes are preserved.
+      description: Converges membership, active departments, explicit default, and delegated roles in one transaction. Cannot grant or retain global Admin independently of current system-group proof. Unrelated scopes and group/bootstrap history are preserved; organization-scoped callers cannot globally reactivate identities. This command is not required for automatic system-group onboarding.
       parameters:
         - $ref: "#/components/parameters/ObjectId"
         - $ref: "#/components/parameters/OrganizationId"

@@ -27,6 +27,7 @@ load_env_file "$ENV_FILE"
 validate_deployment_target stack-a
 validate_required "RESOURCE_GROUP" "AZURE_SUBSCRIPTION_ID"
 validate_azure_context
+require_administration_orchestrator
 
 if [[ ! -f "$ARTIFACT_PATH" ]]; then
   log_fatal "Artifact not found: $ARTIFACT_PATH"
@@ -43,6 +44,11 @@ STACK_A_APP_NAME="$(get_terraform_output "infra/terraform/live/stack-a" "app_nam
 
 if [[ -z "$STACK_A_APP_NAME" ]]; then
   log_fatal "Failed to resolve Stack A app name from terraform output"
+fi
+if [[ "${APP_AUTH_MODE:-simple}" == entra ]]; then
+  artifact_contract="$(unzip -p "$ARTIFACT_PATH" dist/build-info.json | node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>process.stdout.write(JSON.parse(s).administrationContract??""))')"
+  [[ "$artifact_contract" == shared-authority-v1 ]] || log_fatal "Artifact lacks the shared-authority-v1 contract; rebuild before deployment."
+  validate_runtime_administration_settings a "$STACK_A_APP_NAME"
 fi
 
 scm_build_enabled="$(az webapp config appsettings list \

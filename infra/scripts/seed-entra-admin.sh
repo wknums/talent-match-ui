@@ -12,16 +12,22 @@ fail() {
 }
 
 usage() {
-  echo "Usage: $0 <env-file> check|apply" >&2
+  echo "Usage: $0 <env-file> check|apply|verify-member --transition-id <uuid>" >&2
   exit 2
 }
 
-[[ $# -eq 2 ]] || usage
+[[ $# -eq 2 || $# -eq 4 ]] || usage
 ENV_FILE="$1"
 MODE="$2"
-[[ "$MODE" == "check" || "$MODE" == "apply" ]] || usage
+[[ "$MODE" == "check" || "$MODE" == "apply" || "$MODE" == "verify-member" ]] || usage
+if [[ "$MODE" == "verify-member" ]]; then
+  [[ $# -eq 4 && "$3" == "--transition-id" && "$4" =~ ^[0-9a-fA-F-]{36}$ ]] || usage
+else
+  [[ $# -eq 2 ]] || usage
+fi
 
 load_env_file "$ENV_FILE"
+[[ "${APP_AUTH_MODE:-entra}" == entra ]] || fail 2 "Bootstrap requires APP_AUTH_MODE=entra; simple mode is not recovery."
 validate_required \
   "AZURE_TENANT_ID" \
   "AZURE_SUBSCRIPTION_ID" \
@@ -30,10 +36,41 @@ validate_required \
   "SQL_DATABASE_NAME" \
   "ENTRA_API_SERVICE_PRINCIPAL_OBJECT_ID" \
   "ENTRA_ADMIN_APP_ROLE_ID" \
-  "ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID" \
   "ENTRA_BOOTSTRAP_ORGANIZATION_NAME" \
   "ENTRA_BOOTSTRAP_DEPARTMENT_NAME"
-validate_azure_context
+if ! (validate_azure_context); then
+  fail 3 "Active tenant/subscription does not match the selected environment; no discovery or mutation."
+fi
+if [[ "$MODE" == "verify-member" ]]; then
+  validate_required ENTRA_ADMIN_ENVIRONMENT_KEY ENTRA_ADMIN_SQL_TARGET_KEY ENTRA_VERIFICATION_MEMBER_OBJECT_ID
+  node "$(to_native_script_path "$SCRIPT_DIR/reconcile-entra-administration.mjs")" verify-member --transition-id "$4" \
+    || fail 7 "administration_transition_incomplete: member verification paused; no production authority or fallback."
+  exit 0
+fi
+select_administration_principal
+if [[ "$ENTRA_ADMIN_PRINCIPAL_MODE" == group ]]; then
+  if [[ "$MODE" == apply ]]; then
+    fail 7 "administration_transition_incomplete: group apply requires durable fencing and fresh SQL/all-stack candidate receipts; current authority is unchanged."
+  fi
+  if preflight="$(node "$(to_native_script_path "$SCRIPT_DIR/reconcile-entra-administration.mjs")" preflight)"; then
+    :
+  else
+    preflight_exit="$?"
+    fail "$preflight_exit" "Group/directory/operator/runtime preflight failed; no fallback or mutation."
+  fi
+  printf '%s\n' "$preflight"
+  [[ -n "${ENTRA_VERIFICATION_MEMBER_OBJECT_ID:-}" ]] \
+    || fail 7 "human_verification_required: explicitly select the direct member-as-self verifier; schema/context/generation/cleanup are unverified."
+  export SQL_SERVER_FQDN="${SQL_SERVER_FQDN:-${SQL_SERVER_NAME}.database.windows.net}"
+  group_summary="$(node "$(to_native_script_path "$SCRIPT_DIR/seed-entra-admin-data.mjs")" check)" \
+    || fail 6 "Group SQL/schema/context inspection failed. Verify the interactive identity and authorized SQL network path."
+  printf '%s\n' "$group_summary"
+  converged="$(node -e 'const p=JSON.parse(process.argv[1]),s=JSON.parse(process.argv[2]); process.stdout.write(p.sqlAdministratorMatches && !p.applicationIncomplete.length && s.authorityContextReady===true && s.cleanupComplete===true && s.identityDisabled!==true ? "true":"false")' "$preflight" "$group_summary")"
+  [[ "$converged" == true ]] || fail 7 "administration_transition_incomplete: schema/context/generation or cleanup has not converged; no production readiness."
+  log_success "Group bootstrap components checked; this is not all-stack deployment certification."
+  exit 0
+fi
+validate_required ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID
 
 query_tsv() {
   local output
@@ -87,10 +124,18 @@ admin_role_enabled="$(query_tsv ad sp show \
 GRAPH_ASSIGNMENTS_URL="https://graph.microsoft.com/v1.0/servicePrincipals/$ENTRA_API_SERVICE_PRINCIPAL_OBJECT_ID/appRoleAssignedTo"
 
 graph_assignment_count() {
-  query_tsv rest \
-    --method get \
-    --url "$GRAPH_ASSIGNMENTS_URL" \
-    --query "length(value[?principalId=='$ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID' && appRoleId=='$ENTRA_ADMIN_APP_ROLE_ID'])"
+  node --input-type=module -e '
+import {pathToFileURL} from "node:url";
+const m=await import(pathToFileURL(process.argv[1]).href);
+const count=await m.readDirectAdminAssignmentCount({
+  graph:(url,init)=>m.azureCliJson(["rest","--method",init.method,"--url",url,"--output","json"]),
+  resourceId:process.env.ENTRA_API_SERVICE_PRINCIPAL_OBJECT_ID,
+  principalId:process.env.ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID,
+  appRoleId:process.env.ENTRA_ADMIN_APP_ROLE_ID,
+});
+process.stdout.write(String(count));
+' "$(to_native_script_path "$SCRIPT_DIR/reconcile-entra-administration.mjs")" \
+    || fail 5 "Complete direct individual Admin assignment evidence is unavailable; no first-page or group-derived shortcut."
 }
 
 ensure_graph_assignment() {
@@ -127,7 +172,13 @@ run_sql_seed() {
   local token_file output seed_script
   token_file="$(mktemp)"
   seed_script="$(to_native_path "$SCRIPT_DIR/seed-entra-admin-data.mjs")"
+  local cli_type cli_id
+  cli_type="$(query_tsv account show --query user.type)"
+  [[ "${cli_type,,}" == user ]] || fail 6 "SQL human bootstrap requires the interactive CLI credential, not a workload."
+  cli_id="$(query_tsv rest --method GET --url 'https://graph.microsoft.com/v1.0/me?$select=id' --query id)"
+  [[ "$cli_id" == "$ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID" ]] || fail 6 "Interactive SQL identity differs from the selected bootstrap individual."
   if ! az account get-access-token \
+    --subscription "$AZURE_SUBSCRIPTION_ID" \
     --resource 'https://database.windows.net/' \
     --query accessToken \
     --output tsv 2>/dev/null | tr -d '\r' > "$token_file"; then
@@ -167,12 +218,18 @@ process.stdout.write(fields.every(field => Boolean(result[field])) ? "true" : "f
 }
 
 if [[ "$MODE" == "apply" ]]; then
+  prior_summary="$(run_sql_seed check)"
+  committed_mode="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).committedMode ?? "")' "$prior_summary")"
+  [[ "$committed_mode" != group ]] || fail 4 "Committed group mode forbids restoring a personal/global Admin source."
   ensure_graph_assignment
   run_sql_seed apply >/dev/null
 fi
 
 graph_count="$(graph_assignment_count)"
 sql_summary="$(run_sql_seed check)"
+committed_mode="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).committedMode ?? "")' "$sql_summary")"
+[[ "$committed_mode" != group ]] \
+  || fail 7 "Explicit individual rollback requires a verified pending candidate and fenced promotion; committed group authority is unchanged."
 sql_ready="$(sql_is_ready "$sql_summary")"
 graph_ready=false
 [[ "$graph_count" == "1" ]] && graph_ready=true

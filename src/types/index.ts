@@ -315,6 +315,7 @@ export interface Job {
   createdAt: string
   status: JobStatus
   currentVersion: JobConfigVersion
+  hasApprovedRubric?: boolean
   jobDescription?: string
   specDocumentId?: string
   rubricDocumentId?: string
@@ -514,6 +515,166 @@ export type MembershipStatus = 'active' | 'revoked'
 export type OrganizationStatus = 'active' | 'retired'
 export type RoleAssignmentSource = 'group' | 'delegated' | 'bootstrap'
 export type RoleAssignmentStatus = 'active' | 'revoked'
+export type AdministrationMode = 'group' | 'individual'
+export type AuthorizationSource = RoleAssignmentSource | 'system_group'
+export type GrantManagementSource = 'deployment' | 'application' | 'independent'
+export type AdministrationPhase = 'preflight' | 'prepared' | 'sql_switched' | 'replacement_verified'
+  | 'authority_committed' | 'retiring' | 'complete' | 'failed' | 'rollback_pending' | 'rolled_back'
+
+/** Committed authority only. Desired input and pending candidates are never production authority. */
+export interface SystemAdministrationConfiguration {
+  id: string
+  environmentKey: string
+  tenantId: string
+  sqlTargetKey: string
+  mode: AdministrationMode
+  groupObjectId: string | null
+  legacyIndividualObjectId: string | null
+  systemRoleGroupMappingId: string | null
+  initialOrganizationId: string
+  initialDepartmentId: string
+  authorityVersion: number
+  committedTransitionId: string | null
+  committedAt: string
+  committedBy: string
+  /** Pending-descriptor metadata only; never supplied by a verification request. */
+  verificationRuntimes?: Partial<Record<'stack-a' | 'stack-b', string>>
+  capabilityInventoryVersion?: string
+}
+
+/** Server-only transient evidence. Never serialize this roster or persist bearer material. */
+export interface DirectoryAdministrationEvidence {
+  tenantId: string
+  groupObjectId: string
+  authorityVersion: number
+  actorObjectId: string
+  collectionStartedAt: string
+  collectedAt: string
+  expiresAt: string
+  complete: boolean
+  compositionValidated: boolean
+  directMemberObjectIds: readonly string[]
+  eligibleUserObjectIds: readonly string[]
+  accountEnabled: boolean | null
+  userType: string | null
+}
+
+/** Exact direct-user binding, collected by a trusted runtime reader, never request data. */
+export interface IndividualDirectoryAdministrationEvidence {
+  tenantId: string
+  objectId: string
+  authorityVersion: number
+  collectionStartedAt: string
+  collectedAt: string
+  expiresAt: string
+  accountEnabled: boolean
+  userType: 'Member'
+  directAdminRoleBinding: true
+  resourceObjectId: string
+  adminAppRoleId: string
+}
+
+export interface AdminEntitlement {
+  source: 'system_group' | 'legacy_individual'
+  evaluatedAt: string
+  validUntil: string
+}
+
+export interface AdministrationExternalOperation {
+  id: string
+  plane: 'directory' | 'sqlAdministrator' | 'bootstrap' | 'stackA' | 'stackB' | 'retirement'
+  intentAt: string
+  completedAt: string | null
+  beforeHash: string | null
+  afterHash: string | null
+  result: 'pending' | 'verified' | 'failed'
+}
+
+export interface AdministrationTransition {
+  id: string
+  targetKey: string
+  desiredFingerprint: string
+  priorConfiguration: SystemAdministrationConfiguration | null
+  candidateConfiguration: SystemAdministrationConfiguration
+  phase: AdministrationPhase
+  committedVersion: number
+  candidateVersion: number
+  leaseOwner: string
+  leaseExpiresAt: string
+  fencingToken: number
+  externalOperations: AdministrationExternalOperation[]
+  priorSqlAdministrator: { objectId: string; settingsHash: string } | null
+  grantInventory: string[]
+  startedAt: string
+  updatedAt: string
+  actorId: string
+  correlationId: string
+  failureCode: string | null
+  /** Terminal handoff metadata; the failed outcome and its evidence remain immutable. */
+  supersedesTransitionId?: string | null
+  supersededByTransitionId?: string | null
+  supersededAt?: string | null
+}
+
+export interface VerificationReceipt {
+  receiptId: string
+  transitionId: string
+  candidateVersion: number
+  mode: AdministrationMode
+  principalObjectId: string
+  tenantId: string
+  memberObjectId: string
+  collectionStartedAt: string
+  collectedAt: string
+  evidenceExpiresAt: string
+  stack: 'stack-a' | 'stack-b' | 'sql'
+  runtimeVersion: string
+  capabilityInventoryVersion: string
+  sqlTargetKey: string
+  sqlAdministratorObjectId: string
+  verifiedAt: string
+  expiresAt: string
+  auditEventId: string
+  correlationId: string
+  /** Transaction-bound local concurrency check, not a public receipt field. */
+  verificationAuthorizationVersion?: number
+}
+
+/** Public application-only receipt; no SQL result can be asserted by a caller. */
+export type CandidateVerificationReceipt = Pick<VerificationReceipt,
+  'receiptId' | 'transitionId' | 'candidateVersion' | 'memberObjectId' | 'runtimeVersion'
+  | 'capabilityInventoryVersion' | 'verifiedAt' | 'expiresAt' | 'correlationId'> & {
+    stack: 'stack-a' | 'stack-b'
+    productionAuthorityGranted: false
+  }
+
+export interface ManagedGrantProvenance {
+  id: string
+  principalObjectId: string
+  principalSid: string | null
+  resource: string
+  permission: string
+  managementSource: GrantManagementSource
+  originatingTransitionId: string | null
+  adoptingTransitionId: string | null
+  retiringTransitionId: string | null
+  beforeState: string
+  afterState: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface AutomaticAdministrationContextRequest {
+  configurationId: string
+  expectedAuthorityVersion: number
+  expectedAuthorizationVersion: number
+  tenantId: string
+  objectId: string
+  profile: { username: string; fullName: string; email: string | null }
+  evidence: DirectoryAdministrationEvidence
+  candidateTransitionId?: string
+  correlationId: string
+}
 
 export interface Organization {
   organizationId: string
@@ -565,6 +726,7 @@ export interface RoleGroupMapping {
   organizationId?: string
   departmentId?: string
   enabled: boolean
+  purpose?: 'scoped' | 'system_admin'
   createdAt: string
   updatedAt: string
   updatedBy: string
@@ -580,6 +742,8 @@ export interface RoleAssignment {
   departmentId?: string
   roleGroupMappingId?: string
   source: RoleAssignmentSource
+  managementSource?: GrantManagementSource
+  managedTransitionId?: string
   status: RoleAssignmentStatus
   effectiveAt: string
   revokedAt?: string
@@ -596,6 +760,9 @@ export interface AuthorizationContext {
   fullName: string
   email?: string
   globalRole: 'admin' | null
+  administrationMode?: AdministrationMode
+  authorityVersion?: number
+  adminEntitlement?: AdminEntitlement | null
   authorizationVersion: number
   memberships: Array<{
     organizationId: string
@@ -608,7 +775,7 @@ export interface AuthorizationContext {
     roleLabel: string
     organizationId: string | null
     departmentId: string | null
-    assignmentSource: RoleAssignmentSource
+    assignmentSource: AuthorizationSource
   }>
   tokenIssuedAt: string
   refreshRequiredAt: string
@@ -620,6 +787,8 @@ export type AuthErrorCode =
   | 'assignment_missing' | 'assignment_revoked' | 'scope_unmapped'
   | 'membership_missing' | 'invalid_job_scope' | 'identity_disabled'
   | 'invalid_navigation_action' | 'navigation_audit_unavailable'
+  | 'admin_configuration_invalid' | 'admin_group_invalid' | 'group_evidence_unavailable'
+  | 'administration_transition_conflict'
 
 export interface EntraAccessRoleAssignment {
   id: string

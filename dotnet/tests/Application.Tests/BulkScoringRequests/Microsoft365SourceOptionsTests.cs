@@ -5,6 +5,27 @@ namespace TalentMatch.Application.Tests.BulkScoringRequests;
 
 public sealed class Microsoft365SourceOptionsTests
 {
+    [Theory]
+    [InlineData("GroupMember.Read.All")]
+    [InlineData("User.Read.All")]
+    [InlineData("Application.Read.All")]
+    public void Product_directory_permissions_neither_replace_nor_expand_delegated_source_authorization(string permission)
+    {
+        var values = GraphSettings();
+        values["ENTRA_RUNTIME_READER_CLIENT_ID"] = "separate-directory-reader";
+        values["ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID"] = "synthetic-product-admin-group";
+
+        var options = BulkScoringOptions.Create(values.GetValueOrDefault, false, false);
+        options.SourceClientId.Should().Be("connector-client-id");
+        options.SourceScopes.Should().Equal(BulkScoringOptions.RequiredSourceScopes);
+
+        values["MICROSOFT365_SOURCE_SCOPES"] =
+            string.Join(' ', BulkScoringOptions.RequiredSourceScopes.Append(permission));
+        var action = () => BulkScoringOptions.Create(values.GetValueOrDefault, false, false);
+        action.Should().Throw<InvalidOperationException>()
+            .WithMessage("*only the required delegated scopes*");
+    }
+
     [Fact]
     public void Options_surface_is_delegated_commercial_cloud_and_contains_no_legacy_reader_inputs()
     {
@@ -21,7 +42,9 @@ public sealed class Microsoft365SourceOptionsTests
             [
                 "AccessModel", "HomeTenantId", "SourceTenantId", "ClientSecret",
                 "ClientCertPath", "ClientCertPassword", "SharePointHosts",
-                "OneDriveHosts", "PermittedRoots", "ApiClientId",
+                "OneDriveHosts", "PermittedRoots", "ApiClientId", "OwningStack",
+                "AllowedHosts", "AllowedSites", "AllowedDrives", "AllowedFolders",
+                "SourceTenantAllowList",
             ]);
     }
 

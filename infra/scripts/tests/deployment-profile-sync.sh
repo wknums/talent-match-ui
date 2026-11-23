@@ -31,7 +31,7 @@ terraform() {
   if [[ "$1" == output && $# -eq 2 ]]; then
     if [[ "${PWD##*/}" == shared ]]; then
       cat <<'JSON'
-{"sql_server_id":{"value":"/subscriptions/test-subscription/resourceGroups/sql-rg/providers/Microsoft.Sql/servers/test-server"},"sql_server_name":{"value":"test-server"},"sql_database_name":{"value":"test-db"},"sql_server_fqdn":{"value":"test-server.database.windows.net"},"app_service_plan_id":{"value":"/subscriptions/test-subscription/resourceGroups/plan-rg/providers/Microsoft.Web/serverfarms/test-plan"},"identity_stack_b_id":{"value":"/subscriptions/test-subscription/resourceGroups/identity-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/identity-b"},"key_vault_id":{"value":"/subscriptions/test-subscription/resourceGroups/vault-rg/providers/Microsoft.KeyVault/vaults/test-vault"},"key_vault_uri":{"value":"https://test-vault.vault.azure.net/"},"source_connector_client_id":{"value":"source-client"},"source_connector_redirect_uris":{"value":[]},"bulk_auth_key_uri":{"value":"https://test-vault.vault.azure.net/keys/bulk-auth"},"unrelated_secret":{"value":"sensitive-output-canary","sensitive":true}}
+{"entra_system_admin_group_object_id":{"value":"stale-group-output"},"entra_bootstrap_admin_object_id":{"value":"stale-individual-output"},"sql_aad_admin_object_id":{"value":"stale-individual-sql-output"},"sql_server_id":{"value":"/subscriptions/test-subscription/resourceGroups/sql-rg/providers/Microsoft.Sql/servers/test-server"},"sql_server_name":{"value":"test-server"},"sql_database_name":{"value":"test-db"},"sql_server_fqdn":{"value":"test-server.database.windows.net"},"app_service_plan_id":{"value":"/subscriptions/test-subscription/resourceGroups/plan-rg/providers/Microsoft.Web/serverfarms/test-plan"},"identity_stack_b_id":{"value":"/subscriptions/test-subscription/resourceGroups/identity-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/identity-b"},"key_vault_id":{"value":"/subscriptions/test-subscription/resourceGroups/vault-rg/providers/Microsoft.KeyVault/vaults/test-vault"},"key_vault_uri":{"value":"https://test-vault.vault.azure.net/"},"source_connector_client_id":{"value":"source-client"},"source_connector_redirect_uris":{"value":[]},"bulk_auth_key_uri":{"value":"https://test-vault.vault.azure.net/keys/bulk-auth"},"unrelated_secret":{"value":"sensitive-output-canary","sensitive":true}}
 JSON
     else
       printf '{"app_url":{"value":"https://actual-b-unique.azurewebsites.net"}}\n'
@@ -59,6 +59,11 @@ APP_AUTH_MODE=simple
 MICROSOFT365_SOURCE_MODE=graph
 MICROSOFT365_SOURCE_REDIRECT_URIS=
 PRIVATE_SETTING="profile-secret-canary"
+ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
+ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID=legacy-retained
+SQL_AAD_ADMIN_OBJECT_ID=legacy-sql-retained
+ENTRA_ADMIN_TRANSITION_STAGE=protected-fixture-stage
+ENTRA_ADMIN_TRANSITION_STAGE=prepare
 ENV
 : > "$PROFILE_SYNC_CALLS"
 bash "$SCRIPT_DIR/../sync-deployment-profile.sh" "$profile" > "$log" 2>&1
@@ -69,7 +74,17 @@ grep -Fq 'register these exact Web callbacks' "$log"
 [[ "$(wc -l < "$PROFILE_SYNC_CALLS" | tr -d '[:space:]')" == 2 ]]
 ! grep -Evq '^(shared|stack-b)\|output -json$' "$PROFILE_SYNC_CALLS"
 ! grep -Eq 'sensitive-output-canary|profile-secret-canary' "$log"
+grep -Fxq 'ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' "$profile"
+grep -Fxq 'ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID=legacy-retained' "$profile"
+grep -Fxq 'SQL_AAD_ADMIN_OBJECT_ID=legacy-sql-retained' "$profile"
+! grep -Fq 'stale-individual-output' "$profile"
+grep -Fxq 'ENTRA_ADMIN_TRANSITION_STAGE=prepare' "$profile"
+grep -Fxq 'ENTRA_ADMIN_TRANSITION_STAGE=protected-fixture-stage' "$profile"
 
+cp "$profile" "$original"
+# This existing lifecycle fixture is simple-auth, not a group-authority transition.
+# Verify preservation above, then remove only its synthetic group selection.
+sed -i '/^ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID=/d' "$profile"
 cp "$profile" "$original"
 : > "$PROFILE_SYNC_CALLS"
 bash "$SCRIPT_DIR/../deploy.sh" "$profile" test plan stack-b-only > "$log" 2>&1

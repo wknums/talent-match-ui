@@ -58,7 +58,8 @@ Use this order to avoid circular dependencies and partial authorization:
 5. Select the bootstrap administrator and configure it as the SQL Entra
    administrator.
 6. Create or reuse only the selected runtime user-assigned managed identities,
-   or authorize Terraform to create those identities.
+   or authorize Terraform to create those identities. Arrange the separately
+   approved Graph application reads and select their manual or Terraform owner.
 7. Grant the actual operator/deployment identity the Azure and Entra rights
    required for the selected operations. **Only for GitHub Actions**, create or
    reuse its deployment app and configure GitHub OIDC federated credentials.
@@ -116,6 +117,7 @@ operations it performs. See section 13 for the deployment-method distinction.
 | Stack A SPA registration, enterprise application, delegated permission and consent | Required | Do not create | Required |
 | Stack B SPA registration, enterprise application, delegated permission and consent | Do not create | Required | Required |
 | Runtime user-assigned managed identity | Stack A only | Stack B only | One per stack |
+| Runtime Microsoft Graph application reads | Three approved reads on Stack A identity | Three approved reads on Stack B identity | Three approved reads on each identity |
 | SQL contained user and three database-role memberships | Stack A identity only | Stack B identity only | Both identities |
 | AWReason application-role assignment, only with `AWR_AUTH_MODE=entra` | One, for Stack A | One, for Stack B | Two, one per identity |
 | Protected API scope, four app roles, user/group assignments and bootstrap administrator | One shared set | One shared set | One shared set |
@@ -418,13 +420,16 @@ Requirements:
 - Do not add the managed identities to user-role groups.
 - Record every group object ID, intended role, organization, and department.
 
-Group object IDs have no deployment `.env` variable. Retain them in the handoff
-record and use them in TalentMatch's group-to-business-scope mappings; do not
-put a group ID into an app-role ID variable.
+For group administration, record the selected global Admin group object ID as
+`ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID`. Leave it blank for the individual mode
+used by this guide's template. Retain scoped group IDs in the handoff record
+and use them in TalentMatch's group-to-business-scope mappings; never put a
+group ID into an app-role ID variable.
 
 ### 8.2 Assign Groups to the API Enterprise Application
 
-For each group:
+For each selected group (do not assign an unused global Admin group when
+individual mode is selected):
 
 1. Open **Enterprise applications > talentmatch-\<environment\>-api**.
 2. Select **Users and groups > Add user/group**.
@@ -445,11 +450,18 @@ performed through TalentMatch rather than by granting Azure RBAC or SQL access.
 
 Select one enabled Entra workforce **Member** user. Do not use a guest account.
 
-The current repository safety contract requires this same user to be:
+For the individual mode selected by this guide's template, the same user is:
 
 1. The Azure SQL logical server's Microsoft Entra administrator.
 2. Directly assigned the protected API `admin` app role.
 3. Identified by `ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID`.
+
+Group mode is also supported: a nonblank
+`ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID` selects the validated security group as
+the global Admin and SQL administrator instead of this individual. It requires
+direct eligible members and the group-assignment licensing check; the retained
+individual is not an implicit fallback. See the [administration runbook](./ENTRA_AUTHORIZATION.md#group-and-legacy-precedence)
+for the fenced transition and verification process.
 
 Record and copy:
 
@@ -489,8 +501,8 @@ For each selected identity, record and copy:
 | Stack B identity resource name | `AZ_IDENTITY_STACK_B_NAME`, only when reusing Stack B | Manual SQL helper: `STACK_B_IDENTITY_NAME` |
 | Identity resource group name | `AZ_IDENTITIES_RG`, when reusing selected identities | Both reused identities must be in this configured resource group |
 | Azure resource ID | No direct `.env` input; Terraform resolves it from identity name and resource group | Handoff and App Service identity attachment |
-| Application (client) ID | No direct `.env` input; Terraform resolves it | Terraform sets runtime `AZURE_CLIENT_ID` on that stack's App Service |
-| Principal (object) ID | No direct `.env` input; Terraform resolves it | Handoff, Azure RBAC and AWReason app-role assignments |
+| Application (client) ID | `ENTRA_RUNTIME_READER_STACK_A_CLIENT_ID` or `ENTRA_RUNTIME_READER_STACK_B_CLIENT_ID` | Terraform also sets runtime `AZURE_CLIENT_ID` on that stack's App Service |
+| Principal (object) ID | `ENTRA_RUNTIME_READER_STACK_A_PRINCIPAL_ID` or `ENTRA_RUNTIME_READER_STACK_B_PRINCIPAL_ID` | Runtime Graph reads, Azure RBAC and AWReason app-role assignments |
 
 The `STACK_A_IDENTITY_NAME`/`STACK_B_IDENTITY_NAME` variables are shell inputs
 for the manual SQL helper, not deployment-profile settings. Use
@@ -513,6 +525,16 @@ Services. A separately operated deployment identity needs Managed Identity
 Operator on these identities and sufficient write permission on the App
 Services.
 
+### 10.1 Approve and provision runtime Graph reads
+
+Each selected runtime identity needs the application permissions
+`GroupMember.Read.All`, `User.Read.All`, and `Application.Read.All` in the
+product tenant, in both individual and group administrator modes. These are
+separate from the SPA's delegated permissions, SQL server directory resolution,
+and optional Microsoft 365 source access. Record approval and choose either
+manual provisioning before preflight or explicitly approved Terraform-owned
+grants, not both. Follow the [manual steps, verification, ownership and recovery guidance](./ENTRA_AUTHORIZATION.md#manual-runtime-managed-identity-permissions).
+
 ## 11. Configure Azure SQL Entra Authentication and Permissions
 
 ### 11.1 Set the SQL Logical Server Entra Administrator
@@ -533,6 +555,10 @@ group into `SQL_RG`. The manual helper uses `SQL_DATABASE_NAME` as well, while
 Terraform supplies runtime `AZURE_SQL_DATABASE_NAME` on each selected app.
 
 On the reused Azure SQL logical server:
+
+For an existing deployment, do not manually replace the current administrator;
+use the reviewed fenced transition in the administration runbook. The portal
+steps below describe initial provisioning or an independently approved change.
 
 1. Open the SQL server in the Azure portal.
 2. Select **Microsoft Entra ID** or **Microsoft Entra admin**.
@@ -974,6 +1000,7 @@ ENTRA_RECRUITER_APP_ROLE_ID=<recruiter-app-role-id>
 ENTRA_BUSINESS_PANEL_APP_ROLE_ID=<business-panel-app-role-id>
 
 # First administrator
+ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID=
 ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID=<enabled-member-user-object-id>
 ENTRA_BOOTSTRAP_ORGANIZATION_NAME=<initial-organization-name>
 ENTRA_BOOTSTRAP_DEPARTMENT_NAME=<initial-department-name>
@@ -981,6 +1008,15 @@ ENTRA_BOOTSTRAP_DEPARTMENT_NAME=<initial-department-name>
 # Customer pre-created runtime managed identities
 AZ_IDENTITIES_REUSE=TRUE
 AZ_IDENTITIES_RG=<managed-identity-resource-group>
+# Set the following client and principal IDs only for selected stacks:
+ENTRA_RUNTIME_READER_STACK_A_CLIENT_ID=<stack-a-managed-identity-client-id>
+ENTRA_RUNTIME_READER_STACK_A_PRINCIPAL_ID=<stack-a-managed-identity-principal-object-id>
+ENTRA_RUNTIME_READER_STACK_B_CLIENT_ID=<stack-b-managed-identity-client-id>
+ENTRA_RUNTIME_READER_STACK_B_PRINCIPAL_ID=<stack-b-managed-identity-principal-object-id>
+ENTRA_GRANT_RUNTIME_READER_CONSENT=FALSE
+ENTRA_ADMIN_ENVIRONMENT_KEY=<stable-environment-key>
+ENTRA_ADMIN_SQL_TARGET_KEY=<stable-exact-sql-target-key>
+# The administration journal uses this existing SQL database; no Blob URL.
 
 # Reused Azure SQL
 AZ_SQL_REUSE=TRUE
@@ -1066,13 +1102,13 @@ Retain these values in the customer handoff register:
 | Selected SPA enterprise application object IDs only | None; handoff only | Consent and enterprise-app administration |
 | Security group object IDs | None; application mappings, not deployment `.env` values | TalentMatch group-to-business-scope mappings |
 | Managed identity resource IDs | No direct `.env` input; Terraform resolves them | Attach identities to App Services |
-| Managed identity client IDs | Runtime `AZURE_CLIENT_ID` only, populated by Terraform | Per-stack managed identity credential selection |
-| Managed identity principal object IDs | None; Terraform resolves them for assignments | AWReason app-role and Azure RBAC assignments |
 | AWReason enterprise application object ID | None; Terraform looks it up using `AWR_API_CLIENT_ID` | AWReason app-role assignment target |
 | Optional Microsoft 365 connector application/service principal object IDs | None; handoff only. Its client ID belongs in `MICROSOFT365_SOURCE_CLIENT_ID` | Connector ownership, consent and federation administration |
 | GitHub deployment service principal object ID, only when GitHub Actions is used | None; handoff only. GitHub secret `AZURE_CLIENT_ID` takes its Application (client) ID instead | Azure RBAC assignments for that deployment identity; not required for CLI-only handoff |
 
 Terraform obtains and wires the managed identity client IDs to the App Services.
+The deployment profile also records each selected runtime reader's client and
+principal IDs as shown in section 14.1.
 The resulting runtime settings are:
 
 ```text
@@ -1121,6 +1157,8 @@ runtime managed identity client ID; these are separate identity contexts.
 - [ ] Resource IDs, client IDs, and principal object IDs are recorded
   separately.
 - [ ] Each identity is attached only to its intended App Service.
+- [ ] Each selected identity has the three approved runtime Graph application
+  reads, with ownership and actual assignment IDs verified.
 - [ ] With `AWR_AUTH_MODE=entra`, each selected identity has a direct
   `TalentMatch.Access` assignment on the AWReason enterprise application.
 - [ ] With AWReason API-key or no authentication, no AWReason Entra assignment

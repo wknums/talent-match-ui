@@ -6,6 +6,104 @@ namespace TalentMatch.Web.Tests;
 public sealed class NavigationShellStateTests
 {
     [Fact]
+    public async Task MalformedAuditResponse_IsVisibleFailureWithUnchangedStateAndPreference()
+    {
+        var browser = new FakeNavigationShellBrowser(new(true, true));
+        var audit = new FakeNavigationAuditClient
+        {
+            OnRecord = _ => Task.FromException<NavigationAuditResult>(new System.Text.Json.JsonException("Invalid outcome")),
+        };
+        await using var state = new NavigationShellState(browser, audit);
+        await state.InitializeAsync();
+        await state.ToggleAsync();
+        state.Notification!.IsRetryable.Should().BeTrue();
+        state.DesktopCollapsed.Should().BeTrue();
+        state.CompactOverlayOpen.Should().BeFalse();
+        browser.PersistedDesktopPreferences.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task RepeatedActivationWhilePending_RecordsOnlyOneEvent()
+    {
+        var browser = new FakeNavigationShellBrowser(new(false, false));
+        var audit = new FakeNavigationAuditClient();
+        var completion = new TaskCompletionSource<NavigationAuditResult>();
+        audit.OnRecord = _ => completion.Task;
+        await using var state = new NavigationShellState(browser, audit);
+        await state.InitializeAsync();
+        var pending = state.ToggleAsync();
+        await state.ToggleAsync();
+        audit.Requests.Should().ContainSingle();
+        state.DesktopCollapsed.Should().BeFalse();
+        completion.SetResult(new(audit.Requests.Single().CorrelationId));
+        await pending;
+        browser.PersistedDesktopPreferences.Should().Equal(true);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ToggleAsync_UncorrelatedOutcomeCannotApplyOrPersist(bool compact)
+    {
+        var browser = new FakeNavigationShellBrowser(new(true, compact));
+        var audit = new FakeNavigationAuditClient
+        {
+            OnRecord = _ => Task.FromResult(new NavigationAuditResult(Guid.NewGuid())),
+        };
+        await using var state = new NavigationShellState(browser, audit);
+        await state.InitializeAsync();
+        await state.ToggleAsync();
+        state.DesktopCollapsed.Should().BeTrue();
+        state.CompactOverlayOpen.Should().BeFalse();
+        browser.PersistedDesktopPreferences.Should().BeEmpty();
+        state.Notification!.IsRetryable.Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PendingToggle_CannotReopenAfterRouteOrBreakpointReconciliation(bool routeChange)
+    {
+        var browser = new FakeNavigationShellBrowser(new(true, true));
+        var audit = new FakeNavigationAuditClient();
+        var completion = new TaskCompletionSource<NavigationAuditResult>();
+        audit.OnRecord = _ => completion.Task;
+        await using var state = new NavigationShellState(browser, audit);
+        await state.InitializeAsync();
+        var pending = state.ToggleAsync();
+        if (routeChange) state.OnRouteChanged();
+        else await browser.RaiseBreakpointChangedAsync(false);
+        completion.SetResult(new(audit.Requests.Single().CorrelationId));
+        await pending;
+        state.CompactOverlayOpen.Should().BeFalse();
+        state.DesktopCollapsed.Should().BeTrue();
+        browser.PersistedDesktopPreferences.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task EscapeAndNewShell_RetainSessionPreferenceWithoutPersistingOverlay()
+    {
+        var browser = new FakeNavigationShellBrowser(new(false, false));
+        var audit = new FakeNavigationAuditClient();
+        await using (var state = new NavigationShellState(browser, audit))
+        {
+            await state.InitializeAsync();
+            await state.ToggleAsync();
+            await browser.RaiseBreakpointChangedAsync(true);
+            await state.ToggleAsync();
+            await browser.RaiseEscapePressedAsync();
+            state.CompactOverlayOpen.Should().BeFalse();
+            state.DesktopCollapsed.Should().BeTrue();
+            browser.PersistedDesktopPreferences.Should().Equal(true);
+        }
+        await using var restored = new NavigationShellState(
+            new FakeNavigationShellBrowser(new(browser.PersistedDesktopPreferences.Single(), false)), audit);
+        await restored.InitializeAsync();
+        restored.NavigationVisible.Should().BeFalse();
+        audit.Requests.Should().HaveCount(2);
+    }
+
+    [Fact]
     public async Task InitializeAsync_RestoresDesktopPreferenceWithoutAuditingOrWriting()
     {
         var browser = new FakeNavigationShellBrowser(

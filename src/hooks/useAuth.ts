@@ -18,11 +18,13 @@ import {
   getCurrentUser,
   login,
   logout as simpleLogout,
+  watchAuthorizationDeadline,
 } from '@/lib/auth'
 import {
   authApi,
   configureApiAuthentication,
   TalentMatchApiError,
+  subscribeAuthorizationInvalidation,
 } from '@/lib/api'
 import {
   appAuthMode,
@@ -119,7 +121,25 @@ function EntraAuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
   const [authorizationContext, setAuthorizationContext] = useState<AuthorizationContext | null>(null)
   const [error, setError] = useState<AuthViewError | null>(null)
+  const [refreshVersion, setRefreshVersion] = useState(0)
   const account = selectAccount(accounts, instance.getActiveAccount())
+
+  useEffect(() => subscribeAuthorizationInvalidation(() => {
+    setUser(null)
+    setAuthorizationContext(null)
+    setStatus('loading')
+    setRefreshVersion(version => version + 1)
+  }), [])
+
+  useEffect(() => {
+    if (!authorizationContext) return
+    return watchAuthorizationDeadline(authorizationContext.refreshRequiredAt, () => {
+      setUser(null)
+      setAuthorizationContext(null)
+      setStatus('loading')
+      setRefreshVersion(version => version + 1)
+    })
+  }, [authorizationContext])
 
   useEffect(() => {
     configureApiAuthentication({
@@ -169,6 +189,9 @@ function EntraAuthProvider({ children }: { children: ReactNode }) {
     void authApi.getAuthorizationContext()
       .then((context) => {
         if (!active) return
+        if (!Number.isFinite(Date.parse(context.refreshRequiredAt)) || Date.parse(context.refreshRequiredAt) <= Date.now()) {
+          throw new TalentMatchApiError('Current access has expired. Refresh your session.', 403, 'group_evidence_unavailable')
+        }
         setAuthorizationContext(context)
         setUser(authorizationContextToUser(context))
         setStatus('authenticated')
@@ -193,7 +216,7 @@ function EntraAuthProvider({ children }: { children: ReactNode }) {
     return () => {
       active = false
     }
-  }, [account, inProgress])
+  }, [account, inProgress, refreshVersion])
 
   const signIn = async () => {
     setError(null)

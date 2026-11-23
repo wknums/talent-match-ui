@@ -81,13 +81,13 @@ export function UserMenu({
               <Users size={16} className="mr-2" />
               Manage Users
             </DropdownMenuItem>
-            {onManageExtractionInstructions && (
-              <DropdownMenuItem onClick={onManageExtractionInstructions}>
-                <ShieldCheck size={16} className="mr-2" />
-                Extraction Instructions
-              </DropdownMenuItem>
-            )}
           </>
+        )}
+        {user.role === 'admin' && onManageExtractionInstructions && (
+          <DropdownMenuItem onClick={onManageExtractionInstructions}>
+            <ShieldCheck size={16} className="mr-2" />
+            Extraction Instructions
+          </DropdownMenuItem>
         )}
         {user.role === 'admin' && onManageUploadSettings && (
           <>

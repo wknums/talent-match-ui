@@ -29,6 +29,10 @@ log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
 log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 log_fatal()   { log_error "$@"; exit 1; }
 
+to_native_script_path() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
+}
+
 write_ci_env_file() {
   set +x
   local env_file="${1:?Usage: write_ci_env_file <path>}"
@@ -47,8 +51,20 @@ write_ci_env_file() {
 # load_env_file — Source a .env_* file, skipping comments and blank lines
 # ---------------------------------------------------------------------------
 load_env_file() {
+  set +x
   local env_file="${1:?Usage: load_env_file <path>}"
   [[ -f "$env_file" ]] || log_fatal "Environment file not found: $env_file"
+  # An absent selection in a newly loaded profile must not inherit another profile.
+  local administration_key
+  for administration_key in ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID \
+    ENTRA_ADMIN_TRANSITION_STAGE ENTRA_ADMIN_TRANSITION_ID ENTRA_ADMIN_LEASE_OWNER ENTRA_ADMIN_FENCING_TOKEN \
+    ENTRA_PRIOR_SQL_ADMIN_OBJECT_ID ENTRA_PRIOR_SQL_ADMIN_LOGIN \
+    ENTRA_RUNTIME_READER_CLIENT_ID ENTRA_RUNTIME_READER_STACK_A_CLIENT_ID ENTRA_RUNTIME_READER_STACK_B_CLIENT_ID \
+    ENTRA_RUNTIME_READER_STACK_A_PRINCIPAL_ID ENTRA_RUNTIME_READER_STACK_B_PRINCIPAL_ID \
+    ENTRA_GRANT_RUNTIME_READER_CONSENT ENTRA_ADMIN_ENVIRONMENT_KEY ENTRA_ADMIN_SQL_TARGET_KEY \
+    ENTRA_GROUP_ASSIGNMENT_LICENSED; do
+    export "$administration_key="
+  done
 
   log_info "Loading environment file: $env_file"
   local line key value line_number=0
@@ -77,6 +93,63 @@ load_env_file() {
     (export "$key=$value") 2>/dev/null && export "$key=$value" 2>/dev/null \
       || log_fatal "Invalid environment entry at $env_file:$line_number: cannot export variable '$key' (it may be read-only)."
   done < "$env_file"
+}
+
+select_administration_principal() {
+  set +x
+  local group="${ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID:-}"
+  group="$(printf '%s' "$group" | tr -d '\r' | xargs)"
+  if [[ -n "$group" ]]; then
+    if [[ ! "$group" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
+      log_error "ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID is populated but malformed; no individual fallback."
+      exit 2
+    fi
+    export ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID="${group,,}"
+    export ENTRA_ADMIN_PRINCIPAL_MODE=group ENTRA_ADMIN_PRINCIPAL_OBJECT_ID="${group,,}"
+    # Keep before-state separate from the desired slot. A label never establishes authority.
+    export ENTRA_PRIOR_SQL_ADMIN_OBJECT_ID="${ENTRA_PRIOR_SQL_ADMIN_OBJECT_ID:-${SQL_AAD_ADMIN_OBJECT_ID:-}}"
+    export ENTRA_PRIOR_SQL_ADMIN_LOGIN="${ENTRA_PRIOR_SQL_ADMIN_LOGIN:-${SQL_AAD_ADMIN_LOGIN:-}}"
+    export SQL_AAD_ADMIN_OBJECT_ID="${group,,}"
+  else
+    export ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID=""
+    export ENTRA_ADMIN_PRINCIPAL_MODE=individual ENTRA_ADMIN_PRINCIPAL_OBJECT_ID="${ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID:-}"
+  fi
+}
+
+# Until US8 supplies durable lease/intent/receipts/CAS, normal entry points may
+# inspect a group candidate but cannot switch SQL or publish production authority.
+require_administration_orchestrator() {
+  select_administration_principal
+  if [[ "$ENTRA_ADMIN_PRINCIPAL_MODE" == group ]]; then
+    log_error "administration_transition_incomplete: group apply requires durable fenced orchestration and fresh SQL/all-stack candidate receipts; current authority is unchanged."
+    exit 7
+  fi
+}
+
+validate_runtime_administration_settings() {
+  set +x
+  local stack="${1:?}" app="${2:?}" settings identity
+  validate_required ENTRA_ADMIN_ENVIRONMENT_KEY ENTRA_ADMIN_SQL_TARGET_KEY
+  local client_key="ENTRA_RUNTIME_READER_STACK_${stack^^}_CLIENT_ID"
+  local principal_key="ENTRA_RUNTIME_READER_STACK_${stack^^}_PRINCIPAL_ID"
+  validate_required "$client_key" "$principal_key"
+  settings="$(az webapp config appsettings list --subscription "$AZURE_SUBSCRIPTION_ID" \
+    --resource-group "$RESOURCE_GROUP" --name "$app" --output json)" \
+    || log_fatal "Runtime settings could not be read; resolve operator permissions."
+  identity="$(az webapp identity show --subscription "$AZURE_SUBSCRIPTION_ID" \
+    --resource-group "$RESOURCE_GROUP" --name "$app" --output json)" \
+    || log_fatal "Runtime managed identity could not be read; resolve operator permissions."
+  # Read only fixed non-secret settings. Never echo the full appsettings response.
+  local authority_script
+  authority_script="$(to_native_script_path "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/reconcile-entra-administration.mjs")"
+  printf '[%s,%s]' "$settings" "$identity" | node --input-type=module -e '
+import {pathToFileURL} from "node:url";
+const {runtimeAdministrationMatches}=await import(pathToFileURL(process.argv[2]).href);
+let input=""; process.stdin.on("data", c => input+=c).on("end", () => {
+  const [settings, identity] = JSON.parse(input);
+  const ok=runtimeAdministrationMatches(process.env,process.argv[1],settings,identity);
+  if (!ok) { console.error("Runtime authority inputs/managed identity do not match the selected profile; no upload."); process.exitCode=1; }
+});' "$stack" "$authority_script" || log_fatal "Runtime administration wiring is incomplete; apply reviewed configuration first."
 }
 
 # ---------------------------------------------------------------------------
@@ -172,8 +245,10 @@ validate_app_insights_config() {
 
 export_tf_vars() {
   validate_app_insights_config
+  select_administration_principal
 
   # Core variables
+  export TF_VAR_subscription_id="${AZURE_SUBSCRIPTION_ID:?AZURE_SUBSCRIPTION_ID is required}"
   export TF_VAR_tenant_id="${AZURE_TENANT_ID:?}"
   export TF_VAR_environment="${ENVIRONMENT:?}"
   export TF_VAR_location="${AZURE_LOCATION:?}"
@@ -237,6 +312,17 @@ export_tf_vars() {
   export TF_VAR_entra_stack_b_redirect_uris="$(csv_to_json "${ENTRA_STACK_B_REDIRECT_URIS:-}")"
   export TF_VAR_entra_create_role_groups="$(bool_to_tf "${ENTRA_CREATE_ROLE_GROUPS:-FALSE}")"
   export TF_VAR_entra_bootstrap_admin_object_id="${ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID:-}"
+  # Design approval is not live consent: explicit separate opt-in, never inferred from auth mode.
+  export TF_VAR_entra_grant_runtime_reader_consent="$(bool_to_tf "${ENTRA_GRANT_RUNTIME_READER_CONSENT:-FALSE}")"
+  export TF_VAR_entra_system_admin_group_object_id="$ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID"
+  export TF_VAR_entra_administration_stage="${ENTRA_ADMIN_TRANSITION_STAGE:-prepare}"
+  export TF_VAR_entra_group_assignment_licensed="$(bool_to_tf "${ENTRA_GROUP_ASSIGNMENT_LICENSED:-FALSE}")"
+  export TF_VAR_entra_bootstrap_organization_name="${ENTRA_BOOTSTRAP_ORGANIZATION_NAME:-}"
+  export TF_VAR_entra_bootstrap_department_name="${ENTRA_BOOTSTRAP_DEPARTMENT_NAME:-}"
+  export TF_VAR_entra_admin_environment_key="${ENTRA_ADMIN_ENVIRONMENT_KEY:-${ENVIRONMENT:-}}"
+  export TF_VAR_entra_admin_sql_target_key="${ENTRA_ADMIN_SQL_TARGET_KEY:-}"
+  export TF_VAR_entra_prior_sql_admin_object_id="${ENTRA_PRIOR_SQL_ADMIN_OBJECT_ID:-}"
+  export TF_VAR_entra_prior_sql_admin_login="${ENTRA_PRIOR_SQL_ADMIN_LOGIN:-}"
 
   # Separate multi-tenant delegated authorization-code connector. It is never the product API
   # registration and has no application permission, site grant, password, or certificate.
@@ -361,6 +447,7 @@ csv_to_json() {
 # ---------------------------------------------------------------------------
 validate_reuse_coordinates() {
   validate_app_insights_config
+  select_administration_principal
 
   local errors=()
   local stack_target="${STACK_TARGET:-both}"
@@ -413,7 +500,7 @@ validate_reuse_coordinates() {
     [[ -z "${ENTRA_API_IDENTIFIER_URI:-}" ]] && errors+=("ENTRA_API_IDENTIFIER_URI is required when APP_AUTH_MODE=entra")
     [[ "$stack_a_enabled" == "true" && -z "${ENTRA_STACK_A_REDIRECT_URIS:-}" ]] && errors+=("ENTRA_STACK_A_REDIRECT_URIS is required when APP_AUTH_MODE=entra and STACK_TARGET includes stack-a")
     [[ "$stack_b_enabled" == "true" && -z "${ENTRA_STACK_B_REDIRECT_URIS:-}" ]] && errors+=("ENTRA_STACK_B_REDIRECT_URIS is required when APP_AUTH_MODE=entra and STACK_TARGET includes stack-b")
-    [[ -z "${ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID:-}" ]] && errors+=("ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID is required when APP_AUTH_MODE=entra")
+    [[ "$ENTRA_ADMIN_PRINCIPAL_MODE" == individual && -z "${ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID:-}" ]] && errors+=("ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID is required in individual mode")
   fi
   if [[ "${AWR_AUTH_MODE:-none}" == "entra" ]]; then
     [[ -z "${AWR_AAD_AUDIENCE:-}" ]] && errors+=("AWR_AAD_AUDIENCE is required when AWR_AUTH_MODE=entra")
@@ -473,16 +560,26 @@ run_terraform() {
   local root_dir="${1:?Usage: run_terraform <root_dir> <action>}"
   local action="${2:?Usage: run_terraform <root_dir> <action>}"
   local plan_exit_code=0
+  local plan_mode="${3:-}" targets=()
+  if [[ "$plan_mode" == sql-bootstrap ]]; then
+    targets=(-target=module.sql)
+    if [[ "${AZ_VNET_REUSE:-FALSE}" == TRUE && "${AZ_SQL_PRIVATE_ENDPOINT_REUSE:-FALSE}" != TRUE ]]; then
+      targets+=('-target=module.networking[0].azurerm_private_endpoint.sql[0]' '-target=module.networking[0].azurerm_private_dns_zone_virtual_network_link.sql[0]')
+    fi
+  fi
 
   TERRAFORM_PLAN_HAS_CHANGES=false
 
   log_info "Running terraform $action in $root_dir"
   pushd "$root_dir" > /dev/null
 
+  printf '[deployment-step] %s:init\n' "${PWD##*/}" >&2
   terraform init -input=false
+  printf '[deployment-step] %s:workspace\n' "${PWD##*/}" >&2
   terraform workspace select -or-create "$(terraform_workspace_name)"
   case "$action" in
     plan)
+      printf '[deployment-step] %s:plan\n' "${PWD##*/}" >&2
       terraform plan -input=false -detailed-exitcode -out=tfplan || plan_exit_code=$?
       if [[ "$plan_exit_code" -eq 2 ]]; then
         TERRAFORM_PLAN_HAS_CHANGES=true
@@ -492,7 +589,71 @@ run_terraform() {
       fi
       ;;
     apply)
-      terraform plan -input=false -out=tfplan
+      printf '[deployment-step] %s:plan\n' "${PWD##*/}" >&2
+      terraform plan -input=false "${targets[@]}" -out=tfplan
+      if [[ "${APP_AUTH_MODE:-simple}" == entra && -n "${TF_VAR_entra_administration_stage:-}" ]]; then
+        printf '[deployment-step] %s:plan-check\n' "${PWD##*/}" >&2
+        # A normal administration transition never replaces a parent server,
+        # database, registration or workload. Inspect only plan action/type
+        # metadata; values/secrets must not be logged or persisted in a report.
+        terraform show -json tfplan | ADMIN_PLAN_MODE="$plan_mode" node -e '
+let text=""; process.stdin.on("data", c=>text+=c).on("end",()=>{
+  const plan=JSON.parse(text);
+  const allowed=JSON.parse(process.env.ADMIN_ALLOWED_RETIREMENTS??"[]");
+  const allowedReaders=JSON.parse(process.env.ADMIN_ALLOWED_RUNTIME_READER_GRANTS??"[]");
+  const plannedReaders=new Set();
+  const equalId=(a,b)=>typeof a==="string"&&typeof b==="string"&&a.toLowerCase()===b.toLowerCase();
+  const normalize=value=>JSON.stringify(value,(_key,v)=>v&&typeof v==="object"&&!Array.isArray(v)
+    ?Object.fromEntries(Object.keys(v).sort().map(key=>[key,v[key]])):v);
+  const preservedServer=value=>{
+    const result=structuredClone(value);
+    for(const admin of result.azuread_administrator??[]) { delete admin.object_id; delete admin.login_username; }
+    return result;
+  };
+  const unsafe=(plan.resource_changes??[]).some(change=>{
+    if(process.env.ADMIN_PLAN_MODE!=="sql-bootstrap" &&
+      ["azurerm_mssql_server","azurerm_mssql_database"].includes(change.type) &&
+      change.change?.actions?.includes("create")) return true;
+    if(["sql-bootstrap","shared-bootstrap"].includes(process.env.ADMIN_PLAN_MODE)) {
+      if((change.change?.actions??[]).some(action=>!["no-op","read","create"].includes(action))) return true;
+      if(process.env.ADMIN_PLAN_MODE==="sql-bootstrap" && change.mode!=="data" &&
+        !change.address?.startsWith("module.sql.") && change.address!=="azurerm_resource_group.main" &&
+        !/^module\.networking\[0\]\.azurerm_(private_endpoint\.sql|private_dns_zone\.sql|private_dns_zone_virtual_network_link\.sql|subnet\.sql_private_endpoint)\[0\]$/.test(change.address??"")) return true;
+      return change.type==="azuread_app_role_assignment" &&
+        change.address?.startsWith("module.entra.azuread_app_role_assignment.runtime_reader[") &&
+        change.change?.actions?.includes("create");
+    }
+    const runtimeReader=change.type==="azuread_app_role_assignment" &&
+      change.address?.startsWith("module.entra.azuread_app_role_assignment.runtime_reader[");
+    if(runtimeReader && change.change?.actions?.includes("delete")) return true;
+    if(change.change?.actions?.includes("delete") &&
+    !(process.env.TF_VAR_entra_administration_stage==="retire" &&
+      change.type==="azuread_app_role_assignment" &&
+      allowed.some(grant=>grant.principalObjectId===change.change.before?.principal_object_id &&
+        grant.resource===change.change.before?.resource_object_id &&
+        grant.permission===change.change.before?.app_role_id))) return true;
+    if(runtimeReader && change.change?.actions?.includes("create")) {
+      const after=change.change.after??{}, unknown=change.change.after_unknown??{};
+      if(process.env.TF_VAR_entra_administration_stage!=="prepare" ||
+        unknown.principal_object_id || unknown.resource_object_id || unknown.app_role_id ||
+        !allowedReaders.some(grant=>grant.present===false &&
+          equalId(grant.principalObjectId,after.principal_object_id) &&
+          equalId(grant.resourceObjectId,after.resource_object_id) &&
+          equalId(grant.appRoleId,after.app_role_id))) return true;
+      const key=[after.principal_object_id,after.resource_object_id,after.app_role_id]
+        .map(value=>value.toLowerCase()).join("/");
+      if(plannedReaders.has(key)) return true;
+      plannedReaders.add(key);
+    }
+    return change.type==="azurerm_mssql_server" && change.change?.before && change.change?.after &&
+      normalize(preservedServer(change.change.before))!==normalize(preservedServer(change.change.after));
+  });
+  const deletedFoundation=["sql-bootstrap","shared-bootstrap"].includes(process.env.ADMIN_PLAN_MODE) &&
+    (plan.resource_drift??[]).some(change=>change.change?.actions?.includes("delete"));
+  if(unsafe || deletedFoundation) { console.error("Administration plan includes an unapproved runtime grant or deletes/replaces a preserved resource; explicit review required."); process.exitCode=4; }
+});'
+      fi
+      printf '[deployment-step] %s:apply\n' "${PWD##*/}" >&2
       terraform apply -input=false -auto-approve tfplan
       ;;
     destroy)
@@ -555,6 +716,28 @@ get_terraform_output_json() {
   echo "$output"
 }
 
+export_shared_runtime_tf_vars() {
+  set +x
+  local root="${1:?Shared Terraform root required}" name
+  for name in app_service_plan_id sql_server_fqdn sql_database_name key_vault_uri apim_gateway_url \
+    bulk_auth_key_uri integration_subnet_id entra_stack_a_client_id entra_stack_b_client_id; do
+    export "TF_VAR_$name=$(get_terraform_output "$root" "$name")"
+  done
+  for name in app_service_plan_id sql_server_fqdn sql_database_name; do
+    local variable="TF_VAR_$name"
+    [[ -n "${!variable:-}" ]] || log_fatal "Required shared runtime output is unavailable: $name."
+  done
+  if [[ "${AZ_VNET_REUSE:-FALSE}" == TRUE && -z "${TF_VAR_integration_subnet_id:-}" ]]; then
+    log_fatal "The selected VNet requires its shared integration subnet output; refusing to remove runtime network integration."
+  fi
+  export TF_VAR_app_insights_connection_string=""
+  if [[ "${TF_VAR_enable_app_insights:-false}" == true ]]; then
+    TF_VAR_app_insights_connection_string="$(get_terraform_output "$root" app_insights_connection_string)"
+    [[ -n "$TF_VAR_app_insights_connection_string" ]] \
+      || log_fatal "Application Insights is enabled but its shared connection string is unavailable."
+  fi
+}
+
 persist_deployment_profile() {
   local env_file="${1:?}" phase="${2:?}"
   local scripts_dir live_dir native_env_file native_helper
@@ -562,7 +745,7 @@ persist_deployment_profile() {
   live_dir="$scripts_dir/../terraform/live"
   local roots=()
   case "$phase" in
-    shared) roots=(shared) ;;
+    shared|sql) roots=(shared) ;;
     apps)
       [[ "${3:-false}" == true ]] && roots+=(stack-a)
       [[ "${4:-false}" == true ]] && roots+=(stack-b)

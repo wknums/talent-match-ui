@@ -31,6 +31,11 @@ mode, and Entra tokens are never accepted in simple mode.
   Settings are loaded when returning to an application route after sign-in. If a token cannot be
   acquired while viewing an application page, the settings provider offers **Sign in again** rather
   than displaying the token library's raw scope message.
+- Concurrent Stack B sign-in, navigation, and menu access checks share the in-flight `/api/auth/me`
+  request instead of invalidating one another. Completed results are not reused for later checks.
+  Expiry or invalidation starts a new check, and superseded responses cannot restore or clear newer
+  access. Superseded callers automatically use a current check rather than requiring **Try again**.
+  Server denials and provider failures are still surfaced.
 - Prompt testing handles interactive token requirements and expired-session denials during loading,
   upload, polling, and test actions with **Sign in again**, returning to the same job URL after
   product sign-in. Browser-selected files are not persisted across sign-in and must be reselected.
@@ -46,13 +51,14 @@ mode, and Entra tokens are never accepted in simple mode.
   without creating another preview or automatically confirming scoring. Missing or blocked
   browser storage produces explicit recovery instructions. Product sign-in remains separate
   from Microsoft 365 source consent.
-- Microsoft Graph is never used for product authorization decisions. All roles, organizations, job
-  access, and departments come from the application database. Stack B bulk scoring uses a separate
+- Product authorization combines the committed shared-database authority generation and scoped
+  assignments with current server-side Microsoft Graph directory evidence, as described below.
+  Stack B bulk scoring uses a separate
   confidential `AzureADMultipleOrgs` connector for delegated SharePoint/work-school OneDrive
   content access (`specs/001-sharepoint-bulk-scoring`). The recruiter completes authorization code
   + PKCE and the worker continues only through an encrypted connection/request-bound cache for that
   delegated user. The product access token is not exchanged for Graph access. There is no
-  application-only reader, `Sites.Selected`, source allow-list, client password/certificate, or
+  application-only **source** reader, `Sites.Selected`, source allow-list, client password/certificate, or
   fallback identity. See `MICROSOFT365_SOURCE_*` and `BULK_*` in `.env.example` and
   `docs/SHAREPOINT_BULK_SCORING_APP_REGISTRATION.md`.
 - Starting a live Microsoft 365 connection also sets a short-lived, protected, `HttpOnly`,
@@ -72,12 +78,49 @@ mode, and Entra tokens are never accepted in simple mode.
 | `recruiter` | Organization + department | Manage jobs within one department |
 | `business_panel` | Organization, department optional | Read-only review access |
 
-A token `roles` claim never grants access on its own. Effective authorization always comes from the
-persisted role assignment, organization membership, and department membership records.
+A token `roles` claim never grants access on its own. Ordinary scoped authorization requires
+persisted assignments, valid memberships and explicit defaults. Global Admin uses the following
+separately controlled administration path; personal context never limits its global capabilities.
+
+### Committed administration authority and evidence
+
+- A nonblank `ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID` selects one security group as the sole human
+  global Admin source. Invalid populated input fails closed; only a blank group selects legacy
+  `ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID` individual mode. A desired environment edit is not itself a
+  cutover: ordinary routes use the last committed shared configuration and `authorityVersion`.
+- Group proof requires complete paged uncast direct membership, group metadata, explicit
+  `accountEnabled`/`userType` reads, and at least one enabled workforce `Member`. Nested groups,
+  guests and non-users (including mixed membership) invalidate the group. Complete uncast
+  transitive enumeration is an omission/incoherence **veto**, never an entitlement source.
+  Disabled direct users cannot qualify. Missing/null eligibility fields are not affirmative proof.
+- The server uses a tenant-bound fixed Graph adapter with application `GroupMember.Read.All`,
+  `User.Read.All` and `Application.Read.All` on selected runtime verification identities.
+  No `Directory.Read.All`, directory writes, ordinary-user permissions or M365 permission
+  expansion is required. Design/code approval is not live consent approval.
+- Legacy individual proof reads the configured resource service principal's complete
+  `appRoleAssignedTo` collection: exact user principal ID/type, resource ID and Admin role ID,
+  plus the enabled `admin` role definition. User `appRoleAssignments` and group-derived grants
+  are not direct-user proof. Legacy bootstrap/context and the `admin` claim are also required.
+- Token group claims, missing claims and overage markers are hints only. Never fetch
+  `_claim_sources` URLs or forward a product token to them. Complete Graph proof can resolve
+  overage; partial, unavailable, expired or incoherent proof denies without individual fallback.
+- Evidence expires no later than five minutes after collection **starts** (the adapters use
+  270 seconds conservatively), never sliding on use, token refresh or error. Protected operations
+  recheck committed generation and local disablement. Token freshness alone is not directory proof.
+
+### Automatic personal context
+
+An eligible group member's first authorized access transactionally converges their profile,
+initial organization/department memberships and explicit default. No personal Admin record,
+direct per-user app-role grant, denied pending-profile onboarding or redeployment is required.
+Existing valid defaults, independent scoped permissions and `IsActive=false` are preserved.
+Historical personal Admin rows, token roles, former mappings and retained bootstrap settings
+cannot independently authorize in committed group mode.
 
 ### Pending profiles
 
-The first successful sign-in by an identity that has no active assignment creates a pending profile
+For an ordinary user without verified system-group entitlement, the first validated configured-tenant
+sign-in with no active assignment creates a pending profile
 record (tenant ID, object ID, username, display name, email) and returns `assignment_missing` (403).
 The pending profile exists only so an administrator can find and assign the person; it grants no
 access. Once an assignment is added the same identity signs in normally without re-registration.
@@ -118,6 +161,13 @@ is never inferred:
   state.
 - Every grant, change, and revocation writes an immutable audit event with actor, action, target,
   correlation ID, and timestamp.
+- Effective group removal or directory disablement must block new privileged **application**
+  operations within 15 minutes after the authoritative change is effective; independent valid
+  scoped roles are evaluated normally. Graph assignment replication is not instantaneous.
+- This is not a custom-API CAE promise, SQL token-cache/session termination deadline, or removal
+  of independently managed SQL rights. SQL administrator replacement is checked with fresh
+  self-authenticated SQL connections. Azure RBAC, directory operator privileges and delegated
+  Microsoft 365 source consent remain separate.
 
 ### Canonical sign-in errors
 
@@ -134,6 +184,9 @@ is never inferred:
 | `membership_missing` | 403 | No active organization or department membership |
 | `scope_unmapped` | 403 | Group mapping does not resolve to an active scope |
 | `identity_disabled` | 403 | Application identity is disabled |
+| `admin_configuration_invalid` / `admin_group_invalid` | 403 | Operator must correct the selected configuration/group |
+| `group_evidence_unavailable` | 403 | Retry current directory verification or contact the operator |
+| `administration_transition_conflict` | 409 | Reload/reconcile the current transition generation |
 
 Operator-facing setup and recovery procedures live in `docs/ENTRA_AUTHORIZATION.md`.
 
@@ -240,10 +293,14 @@ All authentication data is stored using the Spark KV persistence API:
 1. Provision the Entra registrations and role groups described in `docs/ENTRA_AUTHORIZATION.md`.
 2. Apply the shared schema changes so organization, department, membership, and role assignment
    tables exist in both stacks.
-3. Bootstrap the first administrator with `ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID`.
-4. Set `APP_AUTH_MODE=entra` on both stacks and restart.
-5. Have each remaining person sign in once to create a pending profile, then assign access through
-   `/api/access-management`.
+3. Select the system group (or deliberately leave it blank for the legacy individual), initial
+   context and runtime-reader/transition inputs in the active untracked profile.
+4. Use the normal deployment `plan`/approved `apply` workflow in the operator guide. It prepares
+   all included runtimes/schema, changes the single SQL administrator slot, requires fresh
+   self-SQL and every-stack application proof, then performs fenced CAS and owned-grant cleanup.
+   Partial verification/cleanup is not readiness. No live execution is implied by these instructions.
+5. Eligible group members receive automatic context. Ordinary users sign in to establish denied
+   pending profiles, then receive scoped access through `/api/access-management`.
 
 After the switch, local password endpoints are no longer mapped: password changes, resets, and reset
 requests are handled by Entra ID.

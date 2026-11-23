@@ -567,6 +567,28 @@ export function EntraAccessManagementDialog({
             <AlertDialogTitle>{confirmation.title}</AlertDialogTitle>
             <AlertDialogDescription>{confirmation.description}</AlertDialogDescription>
           </AlertDialogHeader>
+          {selected && (
+            <div className="grid gap-2 text-sm">
+              <p>{selected.fullName} — {selected.username} <code>{selected.objectId}</code></p>
+              {pendingAction?.kind === 'organization' && (
+                <dl className="grid gap-1">
+                  <div><dt>Organization</dt><dd>{selectedOrganization?.name} ({organizationId})</dd></div>
+                  <div><dt>Membership</dt><dd>{membershipStatus}</dd></div>
+                  <div><dt>Departments</dt><dd>{departmentIds.map(id => availableDepartments.find(item => item.id === id)?.name ?? id).join(', ') || 'None'}</dd></div>
+                  <div><dt>Default department</dt><dd>{availableDepartments.find(item => item.id === defaultDepartmentId)?.name ?? 'None'}</dd></div>
+                  <div><dt>Delegated roles</dt><dd>{desiredRoles.map(role =>
+                    `${role.role} / ${role.departmentId ? availableDepartments.find(item => item.id === role.departmentId)?.name ?? role.departmentId : 'Organization-wide'}`,
+                  ).join(', ') || 'None'}</dd></div>
+                </dl>
+              )}
+              {pendingAction?.kind === 'revoke' && (
+                <p>{pendingAction.assignment.role} — {organizations.find(item => item.id === pendingAction.organizationId)?.name ?? pendingAction.organizationId}
+                  {' / '}{pendingAction.assignment.departmentId
+                    ? organizations.flatMap(item => item.departments).find(item => item.id === pendingAction.assignment.departmentId)?.name ?? pendingAction.assignment.departmentId
+                    : 'Organization-wide'}</p>
+              )}
+            </div>
+          )}
           <AlertDialogFooter>
             <AlertDialogCancel disabled={saving}>Cancel</AlertDialogCancel>
             <AlertDialogAction onClick={() => void confirmAction()} disabled={saving}>

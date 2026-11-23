@@ -5,17 +5,21 @@ import type {
   EntraOrganizationAccess,
   PutOrganizationAccessRequest,
   UpdateEntraAccessUserRequest,
+  AutomaticAdministrationContextRequest,
 } from '../../../src/types/index.js'
 import {
   AccessManagementActor,
   EntraAccessError,
+  validateScopedRoleAssignments,
   type EntraAccessSearchOptions,
 } from '../../services/entra-access-management.js'
 import { getPool, isAzureSql, sql } from '../db.js'
 import { lockedTable, T } from '../table-names.js'
 import type { StorageExecutor } from '../types.js'
+import { administrationFailure, administrationQuery, configurationFromRow, requireCurrentGroupEvidence } from './administration-repo.js'
 
 export interface EntraAccessManagementRepository {
+  convergeSystemAdministratorContext(request: AutomaticAdministrationContextRequest, now?: () => Date): Promise<EntraAccessUser>
   list(actor: AccessManagementActor, options: EntraAccessSearchOptions): Promise<EntraAccessUserPage>
   get(actor: AccessManagementActor, objectId: string): Promise<EntraAccessUser | undefined>
   updateUser(
@@ -36,6 +40,145 @@ export interface EntraAccessManagementRepository {
     assignmentId: string,
     expectedVersion: number,
   ): Promise<EntraAccessUser>
+}
+
+async function convergeSystemAdministratorContext(
+  request: AutomaticAdministrationContextRequest, now = () => new Date(),
+): Promise<EntraAccessUser> {
+  const pool = await getPool()
+  const transaction = pool.transaction()
+  await transaction.begin(isAzureSql ? sql.ISOLATION_LEVEL.SERIALIZABLE : undefined)
+  try {
+    let configuration
+    if (request.candidateTransitionId) {
+      const pending = await administrationQuery(transaction, `SELECT * FROM ${lockedTable('AdministrationTransitions')} WHERE Id=@id`,
+        { id: request.candidateTransitionId })
+      const row = pending.recordset[0]
+      if (!row || !['sql_switched', 'replacement_verified'].includes(row.Phase)
+        || Date.parse(row.LeaseExpiresAt) <= now().getTime()) administrationFailure()
+      configuration = JSON.parse(row.CandidateConfiguration)
+      const committed = await administrationQuery(transaction, `SELECT AuthorityVersion FROM ${lockedTable('SystemAdministrationConfigurations')}
+        WHERE EnvironmentKey=@environment AND TenantId=@tenant AND SqlTargetKey=@target`,
+        { environment: configuration.environmentKey, tenant: request.tenantId, target: configuration.sqlTargetKey })
+      if ((Number(committed.recordset[0]?.AuthorityVersion) || 0) !== Number(row.CommittedVersion)
+        || configuration.id !== request.configurationId || configuration.tenantId !== request.tenantId
+        || configuration.authorityVersion !== Number(row.CandidateVersion)) administrationFailure()
+    } else {
+      const stored = await administrationQuery(transaction, `SELECT * FROM ${lockedTable('SystemAdministrationConfigurations')}
+        WHERE Id=@id AND TenantId=@tenant`, { id: request.configurationId, tenant: request.tenantId })
+      if (!stored.recordset[0]) administrationFailure('admin_configuration_invalid')
+      configuration = configurationFromRow(stored.recordset[0])
+    }
+    if (configuration.authorityVersion !== request.expectedAuthorityVersion) administrationFailure()
+    if (configuration.mode !== 'group') administrationFailure('admin_configuration_invalid')
+    const mapping = await administrationQuery(transaction, `SELECT Id FROM ${lockedTable('RoleGroupMappings')}
+      WHERE Id=@id AND TenantId=@tenant AND GroupObjectId=@groupId AND Role='admin'
+      AND Purpose='system_admin' AND Enabled=1`, {
+      id: configuration.systemRoleGroupMappingId, tenant: request.tenantId, groupId: configuration.groupObjectId,
+    })
+    if (!mapping.recordset[0]) administrationFailure('admin_configuration_invalid')
+    let target = await readTarget(transaction, request.tenantId, request.objectId)
+    if (target && !asBoolean(target.IsActive)) administrationFailure('identity_disabled')
+    requireCurrentGroupEvidence(request.evidence, configuration, request.objectId, now())
+    const context = await administrationQuery(transaction, `SELECT d.Id FROM ${lockedTable('Departments', 'd')}
+      INNER JOIN ${lockedTable('Organizations', 'o')} ON o.Id=d.OrganizationId
+      WHERE d.Id=@department AND d.OrganizationId=@organization AND d.Status='active' AND o.Status='active'`, {
+      department: configuration.initialDepartmentId, organization: configuration.initialOrganizationId,
+    })
+    if (!context.recordset[0]) throw new EntraAccessError('invalid_scope', 'The initial context is not active.', 400)
+    let changed = !target
+    if (!target) {
+      if (request.expectedAuthorizationVersion !== 0) throw new EntraAccessError('version_conflict', 'Authorization state changed.', 409)
+      // Immutable ID is the object ID, not a group, username or administrator-entered profile.
+      await administrationQuery(transaction, `INSERT INTO ${T('Users')}
+        (Id,Username,Role,FullName,Email,AuthenticationProvider,EntraTenantId,EntraObjectId,PasswordHash,IsActive,AuthorizationVersion)
+        VALUES (@id,@username,'recruiter',@fullName,@email,'entra',@tenant,@object,NULL,1,0)`, {
+        id: request.objectId, username: request.profile.username, fullName: request.profile.fullName, email: request.profile.email ?? '',
+        tenant: request.tenantId, object: request.objectId,
+      })
+      target = await readTarget(transaction, request.tenantId, request.objectId)
+    }
+    const organizations = await administrationQuery(transaction, `SELECT om.*,
+      dm.UserId AS DefaultUserId,dm.OrganizationId AS DefaultOrganizationId,dm.Status AS DefaultStatus,
+      d.Status AS DepartmentStatus,o.Status AS OrganizationStatus
+      FROM ${lockedTable('OrganizationMemberships', 'om')}
+      LEFT JOIN ${T('DepartmentMemberships')} dm ON dm.Id=om.DefaultDepartmentMembershipId
+      LEFT JOIN ${T('Departments')} d ON d.Id=dm.DepartmentId AND d.OrganizationId=dm.OrganizationId
+      INNER JOIN ${T('Organizations')} o ON o.Id=om.OrganizationId
+      WHERE om.UserId=@user AND om.Status='active'`, { user: target.Id })
+    for (const membership of organizations.recordset) {
+      if (membership.DefaultUserId && (membership.DefaultUserId !== target.Id || membership.DefaultOrganizationId !== membership.OrganizationId)) {
+        throw new EntraAccessError('invalid_scope', 'Existing scope context is inconsistent.', 400)
+      }
+      if (membership.OrganizationStatus !== 'active'
+        || ((membership.DefaultStatus !== 'active' || membership.DepartmentStatus !== 'active')
+          && membership.OrganizationId !== configuration.initialOrganizationId)) {
+        throw new EntraAccessError('invalid_scope', 'Existing scope context requires explicit repair.', 400)
+      }
+    }
+    const existingInitial = organizations.recordset.find(row => row.OrganizationId === configuration.initialOrganizationId)
+    const departments = await administrationQuery(transaction, `SELECT dm.* FROM ${lockedTable('DepartmentMemberships', 'dm')}
+      INNER JOIN ${T('Departments')} d ON d.Id=dm.DepartmentId AND d.OrganizationId=dm.OrganizationId AND d.Status='active'
+      WHERE dm.UserId=@user AND dm.OrganizationId=@organization AND dm.Status='active'`, {
+      user: target.Id, organization: configuration.initialOrganizationId,
+    })
+    const missingContext = !existingInitial || !departments.recordset.some(row => row.DepartmentId === configuration.initialDepartmentId)
+      || existingInitial.DefaultStatus !== 'active' || existingInitial.DepartmentStatus !== 'active'
+    const changedProfile = target.Username !== request.profile.username || target.FullName !== request.profile.fullName
+      || (target.Email || '') !== (request.profile.email || '')
+    changed ||= missingContext || changedProfile
+    const currentVersion = Number(target.AuthorizationVersion)
+    if (currentVersion !== request.expectedAuthorizationVersion
+      && (changed || request.expectedAuthorizationVersion > currentVersion)) {
+      throw new EntraAccessError('version_conflict', 'Authorization state changed. Refresh and retry.', 409)
+    }
+    if (missingContext) {
+      const desired = [...new Set([...departments.recordset.map(row => String(row.DepartmentId)), configuration.initialDepartmentId])]
+      let defaultDepartment = configuration.initialDepartmentId
+      if (existingInitial?.DefaultStatus === 'active' && existingInitial?.DepartmentStatus === 'active') {
+        defaultDepartment = departments.recordset.find(row => row.Id === existingInitial.DefaultDepartmentMembershipId)?.DepartmentId ?? defaultDepartment
+      }
+      await convergeMembership(transaction, {
+        tenantId: request.tenantId, objectId: request.objectId, globalAdmin: true,
+        organizationAdminIds: [], correlationId: request.correlationId,
+      }, target, configuration.initialOrganizationId, {
+        expectedVersion: currentVersion, profile: request.profile,
+        membership: { status: 'active', departmentIds: desired, defaultDepartmentId: defaultDepartment }, roleAssignments: [],
+      })
+    }
+    if (changed) {
+      await updateProfile(transaction, target.Id, request.profile)
+      await advanceVersion(transaction, target.Id, currentVersion)
+      await administrationQuery(transaction, `INSERT INTO ${T('ProcessingEvents')}
+        (Id,Actor,Action,EntityType,EntityId,DetailsJson,Timestamp,CorrelationId)
+        VALUES (@id,@actor,'auth.admin.context.provisioned','Authorization',@actor,@details,SYSUTCDATETIME(),@correlation)`, {
+        id: randomUUID(), actor: request.objectId, correlation: request.correlationId,
+        details: JSON.stringify({ tenantId: request.tenantId, principalObjectId: configuration.groupObjectId,
+          subjectObjectId: request.objectId, targetKey: configuration.sqlTargetKey, authorityVersion: configuration.authorityVersion,
+          result: 'succeeded' }),
+      })
+    }
+    // A long transaction cannot turn evidence that expired while writing into a successful context.
+    requireCurrentGroupEvidence(request.evidence, configuration, request.objectId, now())
+    const aggregate = await readAggregate(transaction, request.tenantId, request.objectId)
+    if (!aggregate) administrationFailure()
+    await transaction.commit()
+    return aggregate
+  } catch (error) {
+    await transaction.rollback()
+    // Failure outcome is outside the rolled-back context transaction; never log a roster.
+    try {
+      await administrationQuery(pool, `INSERT INTO ${T('ProcessingEvents')}
+        (Id,Actor,Action,EntityType,EntityId,DetailsJson,Timestamp,CorrelationId)
+        VALUES (@id,@actor,'auth.admin.group.denied','Authorization',@actor,@details,SYSUTCDATETIME(),@correlation)`, {
+        id: randomUUID(), actor: request.objectId, correlation: request.correlationId,
+        details: JSON.stringify({ tenantId: request.tenantId, subjectObjectId: request.objectId,
+          authorityVersion: request.expectedAuthorityVersion, result: 'denied',
+          reasonCode: error && typeof error === 'object' && 'code' in error ? error.code : 'internal_error' }),
+      })
+    } catch { /* A failed audit never converts a denial into an allow. */ }
+    throw error
+  }
 }
 
 interface StoredAuthority {
@@ -61,6 +204,7 @@ async function appendAudit(
   objectId: string,
   operation: string,
   code: string,
+  organizationId?: string,
 ): Promise<void> {
   await executor.request()
     .input('id', sql.NVarChar, randomUUID())
@@ -68,17 +212,19 @@ async function appendAudit(
     .input('action', sql.NVarChar, action)
     .input('entityType', sql.NVarChar, 'entra_access_user')
     .input('entityId', sql.NVarChar, objectId)
-    .input('details', sql.NVarChar, JSON.stringify({ operation, code }))
+    .input('details', sql.NVarChar, JSON.stringify({
+      operation, code, tenantId: actor.tenantId, targetObjectId: objectId, organizationId,
+    }))
     .input('correlationId', sql.NVarChar, actor.correlationId)
     .query(`INSERT INTO ${T('ProcessingEvents')} (Id, Actor, Action, EntityType, EntityId, DetailsJson, Timestamp, CorrelationId)
       VALUES (@id, @actor, @action, @entityType, @entityId, @details, SYSUTCDATETIME(), @correlationId)`)
 }
 
-async function readAuthority(executor: StorageExecutor, actor: AccessManagementActor): Promise<StoredAuthority> {
+export async function readAuthority(executor: StorageExecutor, actor: AccessManagementActor): Promise<StoredAuthority> {
   const user = await executor.request()
     .input('tenantId', sql.NVarChar, actor.tenantId)
     .input('objectId', sql.NVarChar, actor.objectId)
-    .query(`SELECT Id, IsActive FROM ${lockedTable('Users')}
+    .query(`SELECT Id, IsActive, AuthorizationVersion FROM ${lockedTable('Users')}
       WHERE AuthenticationProvider = 'entra' AND EntraTenantId = @tenantId AND EntraObjectId = @objectId`)
   if (!user.recordset[0] || !asBoolean(user.recordset[0].IsActive)) {
     throw new EntraAccessError('forbidden', 'The actor is not an active Entra identity.', 403)
@@ -88,17 +234,44 @@ async function readAuthority(executor: StorageExecutor, actor: AccessManagementA
     .input('tenantId', sql.NVarChar, actor.tenantId)
     .input('objectId', sql.NVarChar, actor.objectId)
     .input('userId', sql.NVarChar, user.recordset[0].Id)
-    .query(`SELECT ra.Role, ra.OrganizationId
+    .query(`SELECT ra.Role, ra.OrganizationId, ra.Source
       FROM ${lockedTable('RoleAssignments', 'ra')}
       WHERE ra.TenantId = @tenantId AND ra.UserObjectId = @objectId AND ra.Status = 'active'
         AND (ra.Role = 'admin' OR (ra.Role = 'organization_admin' AND EXISTS (
           SELECT 1 FROM ${T('OrganizationMemberships')} om
           WHERE om.UserId = @userId AND om.OrganizationId = ra.OrganizationId AND om.Status = 'active'
         )))`)
+  const configurations = await administrationQuery(executor, `SELECT * FROM ${lockedTable('SystemAdministrationConfigurations')}
+    WHERE TenantId=@tenant`, { tenant: actor.tenantId })
+  let globalAdmin = false
+  if (configurations.recordset.length) {
+    const proof = actor.administrationProof
+    const configuration = proof ? configurations.recordset.find(row =>
+      row.EnvironmentKey === proof.environmentKey && row.SqlTargetKey === proof.sqlTargetKey) : undefined
+    if (configuration && proof && actor.globalAdmin && proof.authorityVersion === Number(configuration.AuthorityVersion)
+      && proof.authorizationVersion === Number(user.recordset[0].AuthorizationVersion)
+      && proof.mode === configuration.Mode && Number.isFinite(Date.parse(proof.validUntil))
+      && Date.parse(proof.validUntil) > Date.now() && Date.parse(proof.validUntil) <= Date.now() + 300_000) {
+      if (configuration.Mode === 'group' && proof.source === 'system_group') {
+        const mapping = await administrationQuery(executor, `SELECT Id FROM ${lockedTable('RoleGroupMappings')}
+          WHERE Id=@id AND TenantId=@tenant AND GroupObjectId=@groupId AND Role='admin'
+          AND Purpose='system_admin' AND Enabled=1 AND OrganizationId IS NULL AND DepartmentId IS NULL`, {
+          id: configuration.SystemRoleGroupMappingId, tenant: actor.tenantId, groupId: configuration.GroupObjectId,
+        })
+        globalAdmin = Boolean(mapping.recordset[0])
+      } else if (configuration.Mode === 'individual' && proof.source === 'legacy_individual'
+        && configuration.LegacyIndividualObjectId === actor.objectId) {
+        globalAdmin = assignments.recordset.some(row => row.Role === 'admin' && row.Source === 'bootstrap')
+      }
+    }
+  } else {
+    // Retained pre-amendment fixture/bootstrap behavior; production resolution requires a committed target.
+    globalAdmin = assignments.recordset.some(row => row.Role === 'admin')
+  }
   return {
-    globalAdmin: assignments.recordset.some(row => row.Role === 'admin'),
+    globalAdmin,
     organizationAdminIds: [...new Set(assignments.recordset
-      .filter(row => row.Role === 'organization_admin' && row.OrganizationId)
+      .filter(row => row.Role === 'organization_admin' && row.OrganizationId && actor.organizationAdminIds.includes(row.OrganizationId))
       .map(row => String(row.OrganizationId)))],
   }
 }
@@ -203,18 +376,53 @@ async function readAggregate(
   }
 }
 
-async function requireTargetVersion(
+async function requireTarget(
   executor: StorageExecutor,
   actor: AccessManagementActor,
   objectId: string,
-  expectedVersion: number,
 ): Promise<any> {
   const target = await readTarget(executor, actor.tenantId, objectId)
   if (!target) throw new EntraAccessError('not_found', 'The tenant-verified Entra profile was not found.', 404)
-  if (Number(target.AuthorizationVersion) !== expectedVersion) {
+  return target
+}
+
+function requireVersionOrEquivalent(target: any, expectedVersion: number, equivalent: boolean): void {
+  if ((!Number.isInteger(expectedVersion) || expectedVersion < 0)
+    || (Number(target.AuthorizationVersion) !== expectedVersion && !equivalent)) {
     throw new EntraAccessError('version_conflict', 'Authorization state changed. Refresh and retry.', 409)
   }
-  return target
+}
+
+function profileMatches(target: any, profile: PutOrganizationAccessRequest['profile']): boolean {
+  return target.Username === profile.username && target.FullName === profile.fullName
+    && (target.Email || '').toLowerCase() === (profile.email || '').toLowerCase()
+}
+
+async function organizationAccessMatches(
+  executor: StorageExecutor, actor: AccessManagementActor, target: any,
+  organizationId: string, request: PutOrganizationAccessRequest,
+): Promise<boolean> {
+  const organization = await executor.request().input('organizationId', sql.NVarChar, organizationId)
+    .query(`SELECT Id FROM ${lockedTable('Organizations')} WHERE Id=@organizationId AND Status='active'`)
+  if (!organization.recordset[0]) throw new EntraAccessError('not_found', 'The organization was not found.', 404)
+  if (request.membership.status === 'active') {
+    const departments = await executor.request().input('organizationId', sql.NVarChar, organizationId)
+      .query(`SELECT Id FROM ${lockedTable('Departments')} WHERE OrganizationId=@organizationId AND Status='active'`)
+    if (!request.membership.departmentIds.every(id => departments.recordset.some(row => row.Id === id))) {
+      throw new EntraAccessError('invalid_scope', 'Every department must be active in the selected organization.', 400)
+    }
+  }
+  const aggregate = await readAggregate(executor, actor.tenantId, target.EntraObjectId)
+  const scope = aggregate!.organizations.find(item => item.organizationId === organizationId)
+  if (!profileMatches(target, request.profile)) return false
+  if (request.membership.status === 'revoked') return !scope
+  if (!scope || scope.defaultDepartmentId !== request.membership.defaultDepartmentId
+    || scope.departmentIds.length !== request.membership.departmentIds.length
+    || !scope.departmentIds.every(id => request.membership.departmentIds.includes(id))) return false
+  const key = (role: { role: string; departmentId: string | null }) => `${role.role}:${role.departmentId ?? ''}`
+  const currentRoles = scope.roleAssignments.filter(item => item.source === 'delegated').map(key)
+  return currentRoles.length === request.roleAssignments.length
+    && request.roleAssignments.every(item => currentRoles.includes(key(item)))
 }
 
 async function advanceVersion(executor: StorageExecutor, userId: string, expectedVersion: number): Promise<void> {
@@ -233,13 +441,17 @@ async function mutate<T>(
   objectId: string,
   operation: string,
   work: (transaction: StorageExecutor) => Promise<T>,
+  organizationId?: string,
 ): Promise<T> {
   const pool = await getPool()
   const transaction = pool.transaction()
   await transaction.begin(isAzureSql ? sql.ISOLATION_LEVEL.SERIALIZABLE : undefined)
   try {
     const result = await work(transaction)
-    await appendAudit(transaction, actor, 'access_management_succeeded', objectId, operation, 'success')
+    if (actor.administrationProof && Date.parse(actor.administrationProof.validUntil) <= Date.now()) {
+      throw new EntraAccessError('forbidden', 'Current administration proof expired. Refresh and retry.', 403)
+    }
+    await appendAudit(transaction, actor, 'access_management_succeeded', objectId, operation, 'success', organizationId)
     await transaction.commit()
     return result
   } catch (error) {
@@ -252,6 +464,7 @@ async function mutate<T>(
         objectId,
         operation,
         error instanceof EntraAccessError ? error.code : 'internal_error',
+        organizationId,
       )
     } catch {
       // The original operation error remains authoritative if audit persistence is unavailable.
@@ -269,7 +482,7 @@ async function updateProfile(
     .input('userId', sql.NVarChar, userId)
     .input('username', sql.NVarChar, profile.username)
     .input('fullName', sql.NVarChar, profile.fullName)
-    .input('email', sql.NVarChar, profile.email)
+    .input('email', sql.NVarChar, profile.email ?? '')
     .query(`UPDATE ${T('Users')} SET Username = @username, FullName = @fullName, Email = @email WHERE Id = @userId`)
 }
 
@@ -387,6 +600,7 @@ async function convergeDelegatedRoles(
 }
 
 const repository: EntraAccessManagementRepository = {
+  convergeSystemAdministratorContext,
   async list(actor, options) {
     const pool = await getPool()
     const authority = await readAuthority(pool, actor)
@@ -436,6 +650,7 @@ const repository: EntraAccessManagementRepository = {
   async get(actor, objectId) {
     const pool = await getPool()
     const authority = await readAuthority(pool, actor)
+    if (!authority.globalAdmin && authority.organizationAdminIds.length === 0) requireAuthority(authority)
     const aggregate = await readAggregate(pool, actor.tenantId, objectId)
     if (!aggregate) return undefined
     if (!authority.globalAdmin) {
@@ -447,46 +662,64 @@ const repository: EntraAccessManagementRepository = {
   },
 
   async updateUser(actor, objectId, request) {
-    await mutate(actor, objectId, 'update_user', async transaction => {
+    return await mutate(actor, objectId, 'update_user', async transaction => {
       const authority = await readAuthority(transaction, actor)
       requireAuthority(authority)
-      const target = await requireTargetVersion(transaction, actor, objectId, request.expectedVersion)
+      const target = await requireTarget(transaction, actor, objectId)
+      const equivalent = (!request.profile || profileMatches(target, request.profile))
+        && (request.isActive === undefined || asBoolean(target.IsActive) === request.isActive)
+      requireVersionOrEquivalent(target, request.expectedVersion, equivalent)
       const update = transaction.request().input('userId', sql.NVarChar, target.Id)
       const sets: string[] = []
       if (request.profile) {
         sets.push('Username = @username', 'FullName = @fullName', 'Email = @email')
         update.input('username', sql.NVarChar, request.profile.username)
           .input('fullName', sql.NVarChar, request.profile.fullName)
-          .input('email', sql.NVarChar, request.profile.email)
+          .input('email', sql.NVarChar, request.profile.email ?? '')
       }
       if (request.isActive !== undefined) {
         sets.push('IsActive = @isActive')
         update.input('isActive', sql.Bit, request.isActive ? 1 : 0)
       }
-      if (sets.length > 0) await update.query(`UPDATE ${T('Users')} SET ${sets.join(', ')} WHERE Id = @userId`)
-      await advanceVersion(transaction, target.Id, request.expectedVersion)
+      if (!equivalent) {
+        if (sets.length > 0) await update.query(`UPDATE ${T('Users')} SET ${sets.join(', ')} WHERE Id = @userId`)
+        await advanceVersion(transaction, target.Id, request.expectedVersion)
+      }
+      return filterAggregateScopes((await readAggregate(transaction, actor.tenantId, objectId))!, authority)
     })
-    return (await this.get(actor, objectId))!
   },
 
   async putOrganizationAccess(actor, objectId, organizationId, request) {
-    await mutate(actor, objectId, 'put_organization_access', async transaction => {
+    return await mutate(actor, objectId, 'put_organization_access', async transaction => {
       const authority = await readAuthority(transaction, actor)
       requireAuthority(authority, organizationId)
-      const target = await requireTargetVersion(transaction, actor, objectId, request.expectedVersion)
-      await updateProfile(transaction, target.Id, request.profile)
-      await convergeMembership(transaction, actor, target, organizationId, request)
-      await convergeDelegatedRoles(transaction, actor, target, organizationId, request)
-      await advanceVersion(transaction, target.Id, request.expectedVersion)
-    })
-    return (await this.get(actor, objectId))!
+      validateScopedRoleAssignments(authority, request)
+      const target = await requireTarget(transaction, actor, objectId)
+      const equivalent = await organizationAccessMatches(transaction, actor, target, organizationId, request)
+      requireVersionOrEquivalent(target, request.expectedVersion, equivalent)
+      if (!equivalent) {
+        await updateProfile(transaction, target.Id, request.profile)
+        await convergeMembership(transaction, actor, target, organizationId, request)
+        await convergeDelegatedRoles(transaction, actor, target, organizationId, request)
+        await advanceVersion(transaction, target.Id, request.expectedVersion)
+      }
+      return filterAggregateScopes((await readAggregate(transaction, actor.tenantId, objectId))!, authority)
+    }, organizationId)
   },
 
   async revokeRole(actor, objectId, organizationId, assignmentId, expectedVersion) {
-    await mutate(actor, objectId, 'revoke_role', async transaction => {
+    return await mutate(actor, objectId, 'revoke_role', async transaction => {
       const authority = await readAuthority(transaction, actor)
       requireAuthority(authority, organizationId)
-      const target = await requireTargetVersion(transaction, actor, objectId, expectedVersion)
+      const target = await requireTarget(transaction, actor, objectId)
+      const assignment = await transaction.request().input('id', sql.NVarChar, assignmentId)
+        .input('userId', sql.NVarChar, target.Id).input('organizationId', sql.NVarChar, organizationId)
+        .query(`SELECT Status FROM ${lockedTable('RoleAssignments')} WHERE Id=@id AND UserId=@userId
+          AND OrganizationId=@organizationId AND Source='delegated' AND Role<>'admin'`)
+      if (!assignment.recordset[0]) throw new EntraAccessError('not_found', 'The delegated role assignment was not found.', 404)
+      const equivalent = assignment.recordset[0].Status === 'revoked'
+      requireVersionOrEquivalent(target, expectedVersion, equivalent)
+      if (equivalent) return filterAggregateScopes((await readAggregate(transaction, actor.tenantId, objectId))!, authority)
       const result = await transaction.request().input('id', sql.NVarChar, assignmentId)
         .input('userId', sql.NVarChar, target.Id).input('organizationId', sql.NVarChar, organizationId)
         .input('updatedBy', sql.NVarChar, actor.objectId)
@@ -496,8 +729,8 @@ const repository: EntraAccessManagementRepository = {
         throw new EntraAccessError('not_found', 'The delegated role assignment was not found.', 404)
       }
       await advanceVersion(transaction, target.Id, expectedVersion)
-    })
-    return (await this.get(actor, objectId))!
+      return filterAggregateScopes((await readAggregate(transaction, actor.tenantId, objectId))!, authority)
+    }, organizationId)
   },
 }
 

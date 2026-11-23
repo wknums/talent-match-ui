@@ -8,6 +8,34 @@ import {
 } from '@/lib/api-real'
 
 describe('Entra API transport', () => {
+  it('builds named recruiter job scopes from effective authority without organization-admin catalog access', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      globalRole: null,
+      memberships: [{ organizationId: 'org', organizationName: 'Contoso', defaultDepartmentId: 'viewer',
+        departments: [{ departmentId: 'recruiting', departmentName: 'Recruiting' }, { departmentId: 'viewer', departmentName: 'Viewer' }] }],
+      authorizations: [
+        { role: 'recruiter', organizationId: 'org', departmentId: 'recruiting' },
+        { role: 'business_panel', organizationId: 'org', departmentId: 'viewer' },
+      ],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    const scopes = await realAPI.getJobScopeOrganizations()
+    expect(scopes).toEqual([{ id: 'org', name: 'Contoso', status: 'active', departments: [
+      { id: 'recruiting', name: 'Recruiting', organizationId: 'org', status: 'active' },
+    ] }])
+    expect(fetchMock).toHaveBeenCalledOnce()
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/auth/me')
+  })
+
+  it('never turns a scope catalog error into a successful empty or default-authorized list', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      error: 'group_evidence_unavailable', message: 'Retry directory verification.', correlationId: 'scope-error',
+    }), { status: 403, headers: { 'Content-Type': 'application/json' } })))
+    await expect(realAPI.getJobScopeOrganizations()).rejects.toMatchObject({
+      status: 403, errorCode: 'group_evidence_unavailable', correlationId: 'scope-error',
+    })
+  })
+
   afterEach(() => {
     resetAuthenticatedTransport()
     vi.unstubAllGlobals()

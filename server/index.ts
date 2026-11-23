@@ -30,6 +30,10 @@ import { createAuthorizationResolver } from './services/authorization.js'
 import { EntraAccessManagementService } from './services/entra-access-management.js'
 import { OrganizationAdminService } from './services/organization-admin.js'
 import { createEntraTokenValidator } from './services/entra-token.js'
+import { DirectoryAdministrationProvider } from './services/directory-administration.js'
+import { createCandidateTokenMiddleware } from './middleware/auth.js'
+import { createAdministrationTransitionVerifier, candidateRuntimeVersion, capabilityInventoryVersion } from './services/administration-transition.js'
+import { ManagedIdentityCredential } from '@azure/identity'
 import { PROTECTED_EXTRACTION_CONTRACT_VERSION } from './services/extraction-contract.js'
 import { DEFAULT_SCORING_GENERATION_INSTRUCTION } from './services/prompt-generation-instructions.js'
 import { promptRepo } from './storage/repos/index.js'
@@ -85,8 +89,25 @@ async function createAuthentication() {
     authorizedClientIds,
     requiredScope: requireEnvironment('ENTRA_API_SCOPE'),
   })
+  const desiredGroup = process.env.ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID?.trim() ?? ''
+  if (desiredGroup && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(desiredGroup)) {
+    throw new Error('ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID must be a valid group object ID; no individual fallback is allowed.')
+  }
+  const readerClientId = process.env.ENTRA_RUNTIME_READER_CLIENT_ID?.trim() || process.env.AZURE_CLIENT_ID?.trim()
+  const directory = new DirectoryAdministrationProvider({
+    tenantId: requireEnvironment('AZURE_TENANT_ID'),
+    apiServicePrincipalObjectId: requireEnvironment('ENTRA_API_SERVICE_PRINCIPAL_OBJECT_ID'),
+    adminAppRoleId: requireEnvironment('ENTRA_ADMIN_APP_ROLE_ID'),
+    credential: readerClientId ? new ManagedIdentityCredential({ clientId: readerClientId }) : new ManagedIdentityCredential(),
+  })
   const authorizationResolver = createAuthorizationResolver(storage, {
-    bootstrapObjectId: requireEnvironment('ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID'),
+    bootstrapObjectId: desiredGroup ? process.env.ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID?.trim() : requireEnvironment('ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID'),
+    directory,
+    requireCommittedConfiguration: true,
+    administrationTarget: {
+      environmentKey: requireEnvironment('ENTRA_ADMIN_ENVIRONMENT_KEY'), tenantId: requireEnvironment('AZURE_TENANT_ID'),
+      sqlTargetKey: requireEnvironment('ENTRA_ADMIN_SQL_TARGET_KEY'),
+    },
   })
   const middleware = createAuthMiddleware({
     mode: 'entra',
@@ -101,6 +122,15 @@ async function createAuthentication() {
       authMiddleware: middleware,
       audit: auditService,
       users: storage.users,
+      candidateAuthMiddleware: createCandidateTokenMiddleware(tokenValidator),
+      administrationReadback: { repository: storage.administration,
+        target: { environmentKey: requireEnvironment('ENTRA_ADMIN_ENVIRONMENT_KEY'), tenantId: requireEnvironment('AZURE_TENANT_ID'),
+          sqlTargetKey: requireEnvironment('ENTRA_ADMIN_SQL_TARGET_KEY') },
+        stack: 'stack-a', runtimeVersion: candidateRuntimeVersion, capabilityInventoryVersion },
+      candidateVerifier: createAdministrationTransitionVerifier(storage, { directory,
+        target: { environmentKey: requireEnvironment('ENTRA_ADMIN_ENVIRONMENT_KEY'), tenantId: requireEnvironment('AZURE_TENANT_ID'),
+          sqlTargetKey: requireEnvironment('ENTRA_ADMIN_SQL_TARGET_KEY') },
+        runtimeVersion: candidateRuntimeVersion, capabilityInventoryVersion }),
     }),
   }
 }
@@ -186,7 +216,6 @@ async function main() {
 
   // Public routes (no auth required)
   app.use('/api/auth', authentication.router)
-  app.use('/api/llm', createLLMRouter())
 
   // Config endpoint (public)
   app.get('/api/config', (_req, res) => {
@@ -209,6 +238,7 @@ async function main() {
 
   // Auth middleware for protected routes
   const authMiddleware = authentication.middleware
+  app.use('/api/llm', authMiddleware, createLLMRouter())
 
   // Protected routes
   const applicationsRouter = createApplicationsRouter()

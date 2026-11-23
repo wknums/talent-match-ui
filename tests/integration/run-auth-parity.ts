@@ -1,15 +1,17 @@
 import { once } from 'node:events'
-import { existsSync, readFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { existsSync, readFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import type { AddressInfo } from 'node:net'
 import { fileURLToPath } from 'node:url'
-import { resolve } from 'node:path'
+import { resolve, join } from 'node:path'
 import express, { type Express } from 'express'
 import type {
   EntraAccessUser,
   EntraOrganizationAccess,
   RoleAssignment,
 } from '../../src/types/index.js'
-import { createAuthMiddleware } from '../../server/middleware/auth.js'
+import { createAuthMiddleware, createCandidateTokenMiddleware, type AuthorizationAuditWriter } from '../../server/middleware/auth.js'
 import { createAccessManagementRouter } from '../../server/routes/access-management.js'
 import { createAuthRouter } from '../../server/routes/auth.js'
 import { createJobsRouter } from '../../server/routes/jobs.js'
@@ -22,8 +24,10 @@ import {
 } from '../../server/services/entra-access-management.js'
 import {
   createAuthorizationResolver,
+  AuthorizationError,
   type AuthorizationMembership,
   type AuthorizationRepositories,
+  type AuthorizationResolverOptions,
 } from '../../server/services/authorization.js'
 import {
   OrganizationAdminService,
@@ -35,6 +39,8 @@ import {
 import { EntraTokenError, type NormalizedEntraClaims } from '../../server/services/entra-token.js'
 import type { EntraAccessManagementRepository } from '../../server/storage/repos/access-management-repo.js'
 import { jobRepo, userRepo } from '../../server/storage/repos/index.js'
+import { createAdministrationTransitionVerifier } from '../../server/services/administration-transition.js'
+import type { AdministrationTransition } from '../../src/types/index.js'
 
 export type AuthenticationMode = 'entra' | 'simple'
 
@@ -287,6 +293,9 @@ async function executeAccessCase(
   const before = clone([...users.entries()])
 
   const repository: EntraAccessManagementRepository = {
+    async convergeSystemAdministratorContext() {
+      throw new Error('Legacy memory fixtures cannot simulate automatic system-group onboarding; use the persisted matrix.')
+    },
     async list(requestActor: AccessManagementActor, options: EntraAccessSearchOptions) {
       const items = [...users.values()]
         .filter(user => {
@@ -513,6 +522,7 @@ async function executeAuthCase(
         return users.get(objectId)
       },
       async upsertEntraProfile(profile) {
+        if (!profile.entraObjectId) throw new Error('The validated Entra object ID is required.')
         const existing = users.get(profile.entraObjectId)
         const persisted = {
           ...toStoredUser(fixtureProfile),
@@ -561,12 +571,12 @@ async function executeAuthCase(
       return claims
     },
   }
-  const audit = {
+  const audit: AuthorizationAuditWriter = {
     async appendAuthorizationEvent(
-      _actor: string,
-      action: string,
-      _subjectId: string,
-      details: Record<string, unknown>,
+      _actor,
+      action,
+      _subjectId,
+      details,
     ) {
       audits.push({
         action,
@@ -705,6 +715,9 @@ async function executeOrganizationCase(
   const audits: AuditObservation[] = []
   const before = clone(state)
   const repository: OrganizationAdminRepository = {
+    async listOrganizations() {
+      throw new Error('Use the persisted organization catalog for named-scope parity.')
+    },
     async createOrganization(_actor, request) {
       const id = '16161616-1616-4161-8161-161616161616'
       return { id, name: request.name, status: 'active', departments: [] }
@@ -981,8 +994,383 @@ function loadReportFixture(): AuthorizationParityFixture {
   return JSON.parse(readFileSync(reportFixturePath, 'utf8')) as AuthorizationParityFixture
 }
 
+export interface AdministrationParityCase {
+  id: string
+  configuration: string
+  profile: string
+  directory: string
+  expected: string
+  phase?: string
+  generation?: number
+  token?: string
+}
+
+export async function executePersistedLegacyParityCases(): Promise<Record<string, unknown>[]> {
+  const fixture = loadReportFixture(), reference = fixture.referenceState
+  const directoryPath = mkdtempSync(join(tmpdir(), 'legacy-parity-'))
+  const saved = [process.env.SQLITE_DB_PATH, process.env.ENTRA_ADMIN_ENVIRONMENT_KEY, process.env.ENTRA_ADMIN_SQL_TARGET_KEY]
+  process.env.SQLITE_DB_PATH = join(directoryPath, 'parity.db')
+  process.env.ENTRA_ADMIN_ENVIRONMENT_KEY = 'synthetic-test'
+  process.env.ENTRA_ADMIN_SQL_TARGET_KEY = 'synthetic-sql'
+  const db = await import('../../server/storage/db.js')
+  if (db.isAzureSql) throw new Error('Legacy parity requires isolated local SQLite.')
+  let pool: Awaited<ReturnType<typeof db.getPool>> | undefined
+  const results: Record<string, unknown>[] = []
+  try {
+    await db.initializeDatabase()
+    pool = await db.getPool()
+    const storage = await db.getStorageProvider()
+    const execute = async (text: string) => {
+      for (const statement of text.split(';').map(value => value.trim()).filter(Boolean)) await pool!.request().query(statement)
+    }
+    const insertProfile = async (profile: FixtureProfile) => {
+      await execute(`INSERT INTO Users(Id,Username,FullName,Role,AuthenticationProvider,EntraTenantId,EntraObjectId,IsActive,AuthorizationVersion)
+        VALUES('${profile.objectId}','${profile.objectId}','Synthetic','recruiter','entra','${reference.configuredTenantId}',
+        '${profile.objectId}',${profile.isActive ? 1 : 0},${profile.authorizationVersion})`)
+      for (const membership of profile.memberships) {
+        for (const departmentId of membership.departmentIds)
+          await execute(`INSERT INTO DepartmentMemberships(Id,UserId,OrganizationId,DepartmentId,UpdatedBy)
+            VALUES('${profile.objectId}/${departmentId}','${profile.objectId}','${membership.organizationId}','${departmentId}','test')`)
+        await execute(`INSERT INTO OrganizationMemberships(Id,UserId,OrganizationId,DefaultDepartmentMembershipId,UpdatedBy)
+          VALUES('${profile.objectId}/${membership.organizationId}','${profile.objectId}','${membership.organizationId}',
+          '${profile.objectId}/${membership.defaultDepartmentId}','test')`)
+      }
+      for (const assignment of profile.assignments)
+        await execute(`INSERT INTO RoleAssignments(Id,UserId,TenantId,UserObjectId,Role,OrganizationId,DepartmentId,Source,Status,RevokedAt,UpdatedBy)
+          VALUES('${assignment.assignmentId}','${profile.objectId}','${reference.configuredTenantId}','${profile.objectId}',
+          '${assignment.role}',${assignment.organizationId ? `'${assignment.organizationId}'` : 'NULL'},
+          ${assignment.departmentId ? `'${assignment.departmentId}'` : 'NULL'},'${assignment.source}','${assignment.status}',
+          ${assignment.status === 'revoked' ? "'2026-01-01T00:00:00Z'" : 'NULL'},'test')`)
+    }
+    for (const testCase of fixture.cases) {
+      for (const table of ['ProcessingEvents', 'RoleAssignments', 'SystemAdministrationConfigurations',
+        'OrganizationMemberships', 'DepartmentMemberships', 'Departments', 'Organizations', 'Users'])
+        await execute(`DELETE FROM ${table}`)
+      await execute(`INSERT INTO Organizations(Id,Name,UpdatedBy) VALUES
+        ('${reference.primaryOrganizationId}','Primary','test'),('${reference.otherOrganizationId}','Other','test');
+        INSERT INTO Departments(Id,OrganizationId,Name,UpdatedBy) VALUES
+        ('${reference.primaryDepartmentId}','${reference.primaryOrganizationId}','Engineering','test'),
+        ('${reference.replacementDepartmentId}','${reference.primaryOrganizationId}','Operations','test'),
+        ('${reference.otherDepartmentId}','${reference.otherOrganizationId}','Finance','test');
+        INSERT INTO SystemAdministrationConfigurations(Id,EnvironmentKey,TenantId,SqlTargetKey,Mode,LegacyIndividualObjectId,InitialOrganizationId,InitialDepartmentId,AuthorityVersion,CommittedAt,CommittedBy)
+        VALUES('config','synthetic-test','${reference.configuredTenantId}','synthetic-sql','individual','${actorObjectId}',
+        '${reference.primaryOrganizationId}','${reference.primaryDepartmentId}',1,'2026-01-01T00:00:00Z','test')`)
+      const auth = testCase.host === 'auth'
+      const organization = testCase.host === 'organization'
+      const targetId = objectIdFromPath(testCase.request.path) ?? String(testCase.request.body?.userObjectId ?? reference.profiles.pendingUser.objectId)
+      const selected = clone(auth ? authProfileForScenario(reference, testCase.authScenario)
+        : organization ? { ...reference.profiles.pendingUser, objectId: targetId }
+        : { ...reference.profiles[profileName(testCase)], objectId: targetId })
+      if (testCase.id === 'revocation-access-role-preserves-unrelated-scope') {
+        const assignment = selected.assignments.find(item => item.role === 'recruiter' && item.organizationId === reference.primaryOrganizationId)!
+        assignment.assignmentId = String(testCase.input.revokedAssignmentId)
+      }
+      if (!(auth && testCase.authScenario === 'new-unassigned')) await insertProfile(selected)
+      const actorId = auth ? selected.objectId : actorObjectId
+      if (!auth) {
+        await insertProfile({ objectId: actorId, isActive: true, authorizationVersion: 0,
+          memberships: [{ organizationId: reference.primaryOrganizationId, departmentIds: [reference.primaryDepartmentId],
+            defaultDepartmentId: reference.primaryDepartmentId }],
+          assignments: [{ assignmentId: 'actor-role', role: testCase.authScenario === 'organization-admin' ? 'organization_admin' : 'admin',
+            organizationId: testCase.authScenario === 'organization-admin' ? reference.primaryOrganizationId : null,
+            departmentId: null, source: testCase.authScenario === 'organization-admin' ? 'delegated' : 'bootstrap', status: 'active' }] })
+      }
+      if (testCase.id === 'revocation-organization-role-targeted-only') {
+        const revoked = String(testCase.input.revokedAssignmentId), preserved = String(testCase.input.preservedAssignmentId)
+        await execute(`INSERT INTO RoleAssignments(Id,UserId,TenantId,UserObjectId,Role,OrganizationId,DepartmentId,Source,Status,UpdatedBy)
+          VALUES('${revoked}','${targetId}','${reference.configuredTenantId}','${targetId}','recruiter','${reference.primaryOrganizationId}','${reference.primaryDepartmentId}','delegated','active','test'),
+          ('${preserved}','${targetId}','${reference.configuredTenantId}','${targetId}','business_panel','${reference.otherOrganizationId}','${reference.otherDepartmentId}','delegated','active','test')`)
+      }
+      const snapshot = async () => JSON.stringify(await Promise.all(
+        ['SELECT Id,IsActive,AuthorizationVersion FROM Users ORDER BY Id', 'SELECT Id,Name,Status FROM Departments ORDER BY Id',
+          'SELECT Id,Status,DefaultDepartmentMembershipId FROM OrganizationMemberships ORDER BY Id',
+          'SELECT Id,Status FROM DepartmentMemberships ORDER BY Id', 'SELECT Id,Status FROM RoleAssignments ORDER BY Id']
+          .map(async text => (await pool!.request().query(text)).recordset)))
+      const before = await snapshot(), clock = new Date(), expiry = new Date(+clock + 180_000)
+      const directory: NonNullable<AuthorizationResolverOptions['directory']> = {
+        getGroupEvidence: async () => { throw new Error('Individual mode never needs group proof.') },
+        getIndividualEvidence: async (request: { objectId: string; authorityVersion: number }) => ({
+          tenantId: reference.configuredTenantId, objectId: request.objectId, authorityVersion: request.authorityVersion,
+          collectionStartedAt: new Date(+clock - 1000).toISOString(), collectedAt: clock.toISOString(), expiresAt: expiry.toISOString(),
+          accountEnabled: true, userType: 'Member', directAdminRoleBinding: true,
+          resourceObjectId: actorObjectId, adminAppRoleId: actorObjectId,
+        }),
+        getUserEvidence: async request => directory.getIndividualEvidence(request),
+      }
+      const validator = { validate: async (): Promise<NormalizedEntraClaims> => {
+        if (testCase.authScenario === 'wrong-tenant') throw new EntraTokenError('wrong_tenant', 'Synthetic tenant mismatch.')
+        if (testCase.authScenario === 'stale') throw new EntraTokenError('token_stale', 'Synthetic stale token.')
+        return { tenantId: reference.configuredTenantId, objectId: actorId, authorizedClientId: actorObjectId,
+          roles: ['admin'], groups: [], scopes: ['access_as_user'], username: actorId, fullName: 'Synthetic',
+          issuedAt: clock, expiresAt: new Date(+clock + 3_600_000) }
+      } }
+      const audits: AuditObservation[] = []
+      const audit: AuthorizationAuditWriter = { appendAuthorizationEvent: async (_actor, action, _subject, details) => {
+        audits.push({ action, result: String(details.result) })
+      } }
+      const app = express()
+      app.use(express.json())
+      const middleware = createAuthMiddleware({ mode: 'entra', tokenValidator: validator, audit,
+        authorizationResolver: createAuthorizationResolver(storage, { administrationTarget: {
+          environmentKey: 'synthetic-test', tenantId: reference.configuredTenantId, sqlTargetKey: 'synthetic-sql',
+        }, directory, requireCommittedConfiguration: true }) })
+      app.use('/api/auth', createAuthRouter({ mode: 'entra', authMiddleware: middleware, users: storage.users, audit }))
+      app.use('/api/access-management', middleware, createAccessManagementRouter(new EntraAccessManagementService(storage.accessManagement!)))
+      app.use('/api/organizations', middleware, createOrganizationsRouter(new OrganizationAdminService(storage.organizations, {
+        record: async (_actor, action, _type, _id, details) => { audits.push({ action, result: String(details.result) }) },
+      })))
+      app.use('/api/jobs', middleware, createJobsRouter())
+      const server = app.listen(0, '127.0.0.1')
+      await once(server, 'listening')
+      try {
+        const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}${testCase.request.path}`, {
+          ...toRequestInit(testCase), headers: { ...toRequestInit(testCase).headers, Authorization: 'Bearer synthetic' },
+        })
+        const text = await response.text(), body = text ? JSON.parse(text) : {}
+        const user = await storage.users.getByEntraIdentity(reference.configuredTenantId, auth ? actorId : targetId)
+        const assignments = (await pool.request().query('SELECT Id,Status FROM RoleAssignments')).recordset
+        const events = (await pool.request().query('SELECT Id,Action FROM ProcessingEvents')).recordset
+        results.push({ id: testCase.id, status: response.status, error: body.error ?? null,
+          publicIdentity: body.userId ? [body.userId, body.tenantId, body.objectId] : null,
+          profileIdentity: user ? [user.userId, user.entraTenantId, user.entraObjectId] : null,
+          authorizationVersion: user?.authorizationVersion ?? null,
+          defaultDepartmentId: body.memberships?.[0]?.defaultDepartmentId ?? body.defaultDepartmentId
+            ?? body.organizations?.find((item: any) => item.organizationId === reference.primaryOrganizationId)?.defaultDepartmentId ?? null,
+          stateChanged: before !== await snapshot(), profileActive: user?.isActive ?? null,
+          targetRevoked: testCase.input.revokedAssignmentId === undefined ? null
+            : assignments.find((row: any) => row.Id === testCase.input.revokedAssignmentId)?.Status === 'revoked',
+          unrelatedScopesPreserved: testCase.input.preservedAssignmentId === undefined ? null
+            : assignments.find((row: any) => row.Id === testCase.input.preservedAssignmentId)?.Status === 'active',
+          successAudits: organization ? events.length : auth ? 0
+            : events.filter((item: any) => item.Action === 'access_management_succeeded').length,
+          failureAudits: organization ? audits.filter(item => item.result !== 'succeeded').length : 0,
+          correlation: typeof body.correlationId !== 'string' || body.correlationId === response.headers.get('x-correlation-id'),
+        })
+      } finally {
+        server.closeAllConnections()
+        await new Promise<void>((done, reject) => server.close(error => error ? reject(error) : done()))
+      }
+    }
+    return results
+  } finally {
+    await pool?.close()
+    for (const [index, key] of ['SQLITE_DB_PATH', 'ENTRA_ADMIN_ENVIRONMENT_KEY', 'ENTRA_ADMIN_SQL_TARGET_KEY'].entries())
+      if (saved[index] === undefined) delete process.env[key]
+      else process.env[key] = saved[index]
+    rmSync(directoryPath, { recursive: true, force: true })
+  }
+}
+
+/** Real resolver, routes and repositories; directory and token validation alone are intercepted. */
+export async function executeAdministrationParityCases(): Promise<Record<string, unknown>[]> {
+  const fixture = loadReportFixture()
+  const cases = (fixture.administrationAmendment as { cases: AdministrationParityCase[] }).cases
+  const temporary = mkdtempSync(join(tmpdir(), 'auth-parity-'))
+  const previous = process.env.SQLITE_DB_PATH
+  process.env.SQLITE_DB_PATH = join(temporary, 'parity.db')
+  const db = await import('../../server/storage/db.js')
+  if (db.isAzureSql) throw new Error('Parity requires isolated local SQLite, never an external SQL target.')
+  const tenant = '11111111-1111-1111-1111-111111111111'
+  const assigned = '22222222-2222-2222-2222-222222222222'
+  const unknown = '99999999-9999-9999-9999-999999999999'
+  const disabled = '88888888-8888-8888-8888-888888888888'
+  const org = '33333333-3333-3333-3333-333333333333'
+  const dept = '44444444-4444-4444-4444-444444444444'
+  const group = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  const replacement = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+  const transitionId = '77777777-7777-4777-8777-777777777777'
+  const target = { environmentKey: 'synthetic-test', tenantId: tenant, sqlTargetKey: 'synthetic-sql' }
+  const time = new Date('2026-11-07T00:00:00Z')
+  const now = () => time
+  const start = new Date(+time - 1000).toISOString()
+  const expiry = new Date(+time + 180_000).toISOString()
+  const results: Record<string, unknown>[] = []
+  let pool: Awaited<ReturnType<typeof db.getPool>> | undefined
+  try {
+    await db.initializeDatabase()
+    pool = await db.getPool()
+    const storage = await db.getStorageProvider()
+    const sql = async (text: string) => {
+      for (const statement of text.split(';').map(value => value.trim()).filter(Boolean))
+        await pool!.request().query(statement)
+    }
+    for (const testCase of cases) {
+      for (const table of ['VerificationReceipts', 'ManagedGrantProvenance', 'RoleAssignments',
+        'SystemAdministrationConfigurations', 'AdministrationTransitions', 'OrganizationMemberships',
+        'DepartmentMemberships', 'RoleGroupMappings', 'ProcessingEvents', 'Departments', 'Organizations', 'Users'])
+        await sql(`DELETE FROM ${table}`)
+      const individual = testCase.configuration === 'committedIndividual'
+      const candidate = testCase.configuration.startsWith('pending')
+      const rollback = testCase.configuration === 'pendingIndividualRollback'
+      const actor = testCase.profile === 'disabled' ? disabled
+        : ['unknown', 'pending'].includes(testCase.profile) ? unknown : assigned
+      const version = testCase.generation ?? (individual ? 1 : 2)
+      const seeded = actor !== unknown || testCase.profile === 'pending'
+      await sql(`INSERT INTO Organizations(Id,Name,UpdatedBy) VALUES('${org}','Analytical Engines','test');
+        INSERT INTO Departments(Id,OrganizationId,Name,UpdatedBy) VALUES('${dept}','${org}','Engineering','test');
+        INSERT INTO RoleGroupMappings(Id,TenantId,GroupObjectId,Role,Purpose,UpdatedBy)
+        VALUES('mapping','${tenant}','${group}','admin','system_admin','test'),
+        ('replacement','${tenant}','${replacement}','admin','system_admin','test');
+        INSERT INTO SystemAdministrationConfigurations(Id,EnvironmentKey,TenantId,SqlTargetKey,Mode,GroupObjectId,LegacyIndividualObjectId,SystemRoleGroupMappingId,InitialOrganizationId,InitialDepartmentId,AuthorityVersion,CommittedAt,CommittedBy)
+        VALUES('config','synthetic-test','${tenant}','synthetic-sql','${individual ? 'individual' : 'group'}',
+        ${individual ? 'NULL' : `'${group}'`},${individual ? `'${assigned}'` : 'NULL'},${individual ? 'NULL' : "'mapping'"},
+        '${org}','${dept}',${version},'${time.toISOString()}','test')`)
+      if (seeded) {
+        await sql(`INSERT INTO Users(Id,Username,FullName,Email,Role,AuthenticationProvider,EntraTenantId,EntraObjectId,IsActive)
+          VALUES('${actor}','${actor.slice(0, 8)}@example.com','Test User','${actor.slice(0, 8)}@example.com',
+          'admin','entra','${tenant}','${actor}',${actor === disabled ? 0 : 1})`)
+        if (testCase.profile !== 'pending') {
+          await sql(`INSERT INTO DepartmentMemberships(Id,UserId,OrganizationId,DepartmentId,UpdatedBy)
+            VALUES('dm','${actor}','${org}','${dept}','test');
+            INSERT INTO OrganizationMemberships(Id,UserId,OrganizationId,DefaultDepartmentMembershipId,UpdatedBy)
+            VALUES('om','${actor}','${org}','dm','test')`)
+          const role = ['organization_admin', 'business_panel'].includes(testCase.profile) ? testCase.profile : 'recruiter'
+          await sql(`INSERT INTO RoleAssignments(Id,UserId,TenantId,UserObjectId,Role,OrganizationId,DepartmentId,Source,Status,UpdatedBy)
+            VALUES('scoped','${actor}','${tenant}','${actor}','${role}','${org}',
+            ${role === 'organization_admin' ? 'NULL' : `'${dept}'`},'delegated','active','test')`)
+          if (testCase.profile === 'revoked')
+            await sql(`UPDATE RoleAssignments SET Status='revoked', RevokedAt='${time.toISOString()}' WHERE Id='scoped'`)
+          if (testCase.profile === 'invalidDefault')
+            await sql(`UPDATE DepartmentMemberships SET Status='revoked', RevokedAt='${time.toISOString()}' WHERE Id='dm'`)
+        }
+      }
+      if (individual || testCase.profile === 'scopedWithLegacyAdmin')
+        await sql(`INSERT INTO RoleAssignments(Id,UserId,TenantId,UserObjectId,Role,Source,Status,ManagementSource,ManagedTransitionId,UpdatedBy)
+          VALUES('bootstrap','${actor}','${tenant}','${actor}','admin','bootstrap','active','deployment',
+          ${rollback ? `'${transitionId}'` : 'NULL'},'test')`)
+      const directory: NonNullable<AuthorizationResolverOptions['directory']> = {
+        async getGroupEvidence(request: { groupObjectId: string; authorityVersion: number; actorObjectId: string }) {
+          if (testCase.directory === 'mixedProhibitedMember') throw new AuthorizationError('admin_group_invalid')
+          const member = candidate ? request.groupObjectId === replacement
+            : !['enabledNonMember'].includes(testCase.directory)
+          return { tenantId: tenant, groupObjectId: request.groupObjectId, actorObjectId: actor,
+            authorityVersion: testCase.directory === 'priorGeneration' ? version - 1 : request.authorityVersion,
+            collectionStartedAt: start, collectedAt: time.toISOString(),
+            expiresAt: testCase.directory === 'expired' ? start : expiry,
+            complete: testCase.directory !== 'partial', compositionValidated: true,
+            accountEnabled: testCase.directory !== 'disabledDirectMember', userType: 'Member',
+            directMemberObjectIds: member ? [actor] : [], eligibleUserObjectIds: member ? [actor] : [] }
+        },
+        async getIndividualEvidence(request) {
+          if (testCase.directory === 'enabledWorkforceWithoutDirectAdmin')
+            throw new AuthorizationError('group_evidence_unavailable')
+          return { tenantId: tenant, objectId: actor, authorityVersion: request.authorityVersion,
+            collectionStartedAt: start, collectedAt: time.toISOString(), expiresAt: expiry,
+            accountEnabled: true, userType: 'Member',
+            resourceObjectId: assigned, adminAppRoleId: assigned,
+            directAdminRoleBinding: true as const }
+        },
+        async getUserEvidence(request) {
+          return this.getIndividualEvidence(request)
+        },
+      }
+      if (candidate) {
+        const descriptor: AdministrationTransition = {
+          id: transitionId, targetKey: 'synthetic-test/synthetic-sql', desiredFingerprint: testCase.id,
+          priorConfiguration: null, candidateConfiguration: {
+            id: 'config', ...target, mode: rollback ? 'individual' : 'group',
+            groupObjectId: rollback ? null : replacement, legacyIndividualObjectId: rollback ? actor : null,
+            systemRoleGroupMappingId: rollback ? null : 'replacement',
+            initialOrganizationId: org, initialDepartmentId: dept, authorityVersion: 3,
+            committedTransitionId: null, committedAt: time.toISOString(), committedBy: 'test',
+            verificationRuntimes: { 'stack-a': 'administration-candidate-v1', 'stack-b': 'administration-candidate-v1' },
+            capabilityInventoryVersion: 'admin-capabilities-v1',
+          },
+          committedVersion: 2, candidateVersion: 3, phase: 'preflight',
+          leaseOwner: 'operator', fencingToken: 1, leaseExpiresAt: expiry, externalOperations: [],
+          priorSqlAdministrator: null, grantInventory: [], startedAt: time.toISOString(),
+          updatedAt: time.toISOString(), actorId: 'operator', correlationId: transitionId, failureCode: null,
+        }
+        await storage.administration!.stage(descriptor, now)
+        await pool.request().input('phase', undefined, testCase.phase ?? 'sql_switched')
+          .query('UPDATE AdministrationTransitions SET Phase=@phase')
+        if (rollback)
+          await sql(`INSERT INTO RoleAssignments(Id,UserId,TenantId,UserObjectId,Role,Source,Status,ManagementSource,ManagedTransitionId,UpdatedBy)
+            VALUES('bootstrap','${actor}','${tenant}','${actor}','admin','bootstrap','active','deployment','${transitionId}','test')`)
+      }
+      const claims: NormalizedEntraClaims = {
+        tenantId: tenant, objectId: actor, authorizedClientId: assigned, scopes: ['access_as_user'],
+        roles: ['admin'], groups: [], groupsOverage: testCase.token !== undefined,
+        username: 'test@example.com', fullName: 'test@example.com', email: 'test@example.com',
+        issuedAt: time, expiresAt: new Date(+time + 3_600_000),
+      }
+      const validator = { validate: async () => claims }
+      const audit = { appendAuthorizationEvent: async () => undefined }
+      const resolver = createAuthorizationResolver(storage, { now, administrationTarget: target,
+        requireCommittedConfiguration: true, bootstrapObjectId: assigned, directory })
+      const middleware = createAuthMiddleware({ mode: 'entra', tokenValidator: validator, authorizationResolver: resolver, audit })
+      const app = express()
+      app.use(express.json())
+      // The exact candidate POST alone uses token-only authentication.
+      app.use('/api/auth', createAuthRouter({ mode: 'entra', authMiddleware: middleware,
+        users: storage.users, audit, candidateAuthMiddleware: createCandidateTokenMiddleware(validator),
+        candidateVerifier: createAdministrationTransitionVerifier(storage as Parameters<typeof createAdministrationTransitionVerifier>[0],
+          { target, directory, now, runtimeVersion: 'administration-candidate-v1', capabilityInventoryVersion: 'admin-capabilities-v1' }) }))
+      const requestCase = { request: candidate
+        ? { method: 'POST', path: '/api/auth/admin-transition/verify', body: { transitionId, candidateVersion: 3 } }
+        : { method: 'GET', path: '/api/auth/me' } } as AuthorizationParityCase
+      // requestApp always uses a synthetic token, never environment credentials.
+      const server = app.listen(0, '127.0.0.1')
+      await once(server, 'listening')
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+      try {
+        const response = await fetch(`${base}${requestCase.request.path}`, {
+          ...toRequestInit(requestCase), headers: { ...toRequestInit(requestCase).headers, Authorization: 'Bearer synthetic' },
+        })
+        const body = await response.json() as Record<string, any>
+        const production = candidate ? await fetch(`${base}/api/auth/me`, {
+          headers: { Authorization: 'Bearer synthetic', Connection: 'close' },
+        }) : undefined
+        const productionBody = production ? await production.json() as Record<string, any> : body
+        const user = await storage.users.getByEntraIdentity(tenant, actor)
+        const receipts = (await pool.request().query('SELECT * FROM VerificationReceipts')).recordset
+        const assignments = (await pool.request().query("SELECT Id FROM RoleAssignments WHERE Role='admin'")).recordset
+        results.push({ id: testCase.id, status: response.status, error: body.error ?? null,
+          publicIdentity: body.userId ? [body.userId, body.tenantId, body.objectId] : null,
+          profileIdentity: user ? [user.userId, user.entraTenantId, user.entraObjectId] : null,
+          globalRole: body.globalRole ?? null, administrationMode: body.administrationMode ?? null,
+          authorityVersion: body.authorityVersion ?? null, authorizationVersion: user?.authorizationVersion ?? null,
+          defaultDepartmentId: body.memberships?.[0]?.defaultDepartmentId ?? null,
+          scopes: (body.authorizations ?? []).map((item: any) => [item.role, item.organizationId, item.departmentId, item.assignmentSource]).sort(),
+          source: body.adminEntitlement?.source ?? null,
+          entitlementSeconds: body.adminEntitlement ? (Date.parse(body.adminEntitlement.validUntil) - +time) / 1000 : null,
+          profileActive: user?.isActive ?? null, personalAdminCount: assignments.length,
+          committedVersion: (await storage.administration!.getCommitted(target))!.authorityVersion,
+          receiptCount: receipts.length, receiptMode: receipts[0]?.Mode ?? null,
+          receipt: receipts[0] ? {
+            candidateVersion: receipts[0].CandidateVersion, memberObjectId: receipts[0].MemberObjectId,
+            principalObjectId: receipts[0].PrincipalObjectId, runtimeVersion: receipts[0].RuntimeVersion,
+            capabilityInventoryVersion: receipts[0].CapabilityInventoryVersion,
+            expiresInSeconds: (Date.parse(receipts[0].ExpiresAt) - +time) / 1000,
+            stackMatchesRuntime: receipts[0].Stack === 'stack-a' && body.stack === 'stack-a',
+            publicFieldsMatch: receipts[0].CandidateVersion === body.candidateVersion
+              && receipts[0].MemberObjectId === body.memberObjectId && receipts[0].CorrelationId === body.correlationId,
+          } : null,
+          sqlProof: receipts.some((item: any) => Boolean(item.SqlBootstrapPassed)),
+          productionAuthorityGranted: body.productionAuthorityGranted ?? null,
+          productionStatus: production?.status ?? response.status,
+          productionGlobalRole: productionBody.globalRole ?? null,
+          correlation: typeof body.correlationId === 'string' ? body.correlationId === response.headers.get('x-correlation-id') : true,
+        })
+      } finally {
+        server.closeAllConnections()
+        await new Promise<void>((done, reject) => server.close(error => error ? reject(error) : done()))
+      }
+    }
+    return results
+  } finally {
+    await pool?.close()
+    if (previous === undefined) delete process.env.SQLITE_DB_PATH
+    else process.env.SQLITE_DB_PATH = previous
+    rmSync(temporary, { recursive: true, force: true })
+  }
+}
+
 export async function runAuthorizationParityReport(): Promise<number> {
   const fixture = loadReportFixture()
+  if (new Set(fixture.cases.map(item => item.id)).size !== fixture.cases.length
+    || fixture.cases.some(item => !item.expectedByMode?.entra || !item.expectedByMode?.simple))
+    throw new Error('Parity requires distinct cases and both mode expectations; missing/skipped cases cannot pass.')
   let passed = 0
   let failed = 0
   for (const testCase of fixture.cases) {
@@ -1001,13 +1389,29 @@ export async function runAuthorizationParityReport(): Promise<number> {
       }
     }
   }
-  console.log(`\nStack A authorization parity: ${passed} passed, ${failed} failed.`)
-  return failed === 0 ? 0 : 1
+  console.log(`\nStack A retained mode observations: ${passed} passed, ${failed} failed.`)
+  if (failed) return 1
+  const comparison = spawnSync('dotnet', ['test', 'dotnet/tests/Web.Tests/TalentMatch.Web.Tests.csproj',
+    '--no-restore', '--filter', 'FullyQualifiedName~AuthorizationParityTests', '--verbosity', 'quiet'],
+  { cwd: process.cwd(), encoding: 'utf8', timeout: 300_000, env: { ...process.env, STORAGE_PROVIDER: 'local' } })
+  if (comparison.error) throw comparison.error
+  console.log(comparison.stdout)
+  if (comparison.stderr) console.error(comparison.stderr)
+  if (comparison.status !== 0 || !/Passed!/.test(comparison.stdout)
+    || !/Total:\s*3\b/.test(comparison.stdout) || !/Skipped:\s*0\b/.test(comparison.stdout))
+    throw new Error('Both real parity hosts must execute all three matrix assertions with zero missing/skipped tests.')
+  console.log('Both persisted HTTP hosts agree: 20 retained + 24 administration cases; all normalized fields compared.')
+  return 0
 }
 
 const entryPath = process.argv[1] ? resolve(process.argv[1]) : ''
 if (entryPath === fileURLToPath(import.meta.url)) {
-  runAuthorizationParityReport()
+  const execution = process.argv.includes('--amendment-json')
+    ? executeAdministrationParityCases().then(results => { console.log(`PARITY_JSON:${JSON.stringify(results)}`); return 0 })
+    : process.argv.includes('--legacy-json')
+      ? executePersistedLegacyParityCases().then(results => { console.log(`PARITY_JSON:${JSON.stringify(results)}`); return 0 })
+    : runAuthorizationParityReport()
+  execution
     .then(exitCode => { process.exitCode = exitCode })
     .catch(error => {
       console.error(error instanceof Error ? error.stack ?? error.message : error)

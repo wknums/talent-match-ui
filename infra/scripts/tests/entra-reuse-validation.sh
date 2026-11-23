@@ -90,4 +90,10 @@ expect_pass stack-a TRUE "" "" "" "" missing-api simple no-identifiers
   [[ -z "$TF_VAR_entra_api_scope_id" && "$TF_VAR_entra_app_role_ids" == "{}" ]]
 )
 
-echo "PASS: Entra identifiers are explicit, validated, mapped without stale defaults, and optional only in simple-auth mode."
+# Execute the real reconciliation functions against fully intercepted paged Graph/
+# ARM fixtures (including runtime consent vs operator rights and fenced reuse).
+(
+  cd "$SCRIPT_DIR/../../.."
+  node --test tests/unit/administration-runtime-permissions.test.mjs
+)
+echo "PASS: create/reuse identifiers, complete directory evidence, permission separation and fenced component reconciliation."

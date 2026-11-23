@@ -119,3 +119,23 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
+variable "entra_system_admin_group_object_id" {
+  type    = string
+  default = ""
+}
+variable "entra_bootstrap_organization_name" {
+  type    = string
+  default = ""
+}
+variable "entra_bootstrap_department_name" {
+  type    = string
+  default = ""
+}
+variable "entra_admin_environment_key" {
+  type    = string
+  default = ""
+}
+variable "entra_admin_sql_target_key" {
+  type    = string
+  default = ""
+}

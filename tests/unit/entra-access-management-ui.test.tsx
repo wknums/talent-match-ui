@@ -107,10 +107,44 @@ describe('Entra access management dialog', () => {
     fireEvent.change(screen.getByLabelText(/role department/i), { target: { value: '40000000-0000-4000-8000-000000000001' } })
     fireEvent.click(screen.getByRole('button', { name: /add recruiter role/i }))
     fireEvent.click(screen.getByRole('button', { name: /review and save access/i }))
+    const confirmation = await screen.findByRole('alertdialog')
+    expect(confirmation.textContent).toContain(user.objectId)
+    expect(confirmation.textContent).toContain('Contoso Talent')
+    expect(confirmation.textContent).toContain('Recruitment Operations')
+    expect(confirmation.textContent).toMatch(/recruiter/i)
     fireEvent.click(await screen.findByRole('button', { name: /save organization access/i }))
 
     await waitFor(() => expect(accessManagementApi.putOrganizationAccess).toHaveBeenCalledOnce())
     expect(screen.getByRole('status').textContent).toMatch(/changes saved/i)
+  })
+
+  it('scoped administrators use returned named scopes but cannot change global activation or grant peers', async () => {
+    render(<EntraAccessManagementDialog open onClose={vi.fn()} globalAdmin={false} />)
+    fireEvent.click(await screen.findByRole('button', { name: /target user/i }))
+    expect(screen.queryByRole('button', { name: /disable identity|reactivate identity|save profile details/i })).toBeNull()
+    fireEvent.change(await screen.findByLabelText(/^organization$/i), { target: { value: '30000000-0000-4000-8000-000000000001' } })
+    expect(screen.getByRole('option', { name: 'Contoso Talent' })).toBeTruthy()
+    expect(screen.queryByRole('option', { name: /organization admin/i })).toBeNull()
+    expect(screen.queryByRole('option', { name: /^admin$/i })).toBeNull()
+    expect(accessManagementApi.updateUser).not.toHaveBeenCalled()
+  })
+
+  it('reactivation is reviewed and a failed save remains visible without a success default', async () => {
+    vi.mocked(accessManagementApi.get).mockResolvedValue({ ...user, isActive: false, authorizationVersion: 4 })
+    vi.mocked(accessManagementApi.updateUser).mockRejectedValue(
+      new TalentMatchApiError('Current authority could not be verified.', 403, 'forbidden', 'synthetic-denial'),
+    )
+    render(<EntraAccessManagementDialog open onClose={vi.fn()} globalAdmin />)
+    fireEvent.click(await screen.findByRole('button', { name: /target user/i }))
+    fireEvent.click(await screen.findByRole('button', { name: /reactivate identity/i }))
+    const confirmation = await screen.findByRole('alertdialog')
+    expect(confirmation.textContent).toContain(user.objectId)
+    expect(accessManagementApi.updateUser).not.toHaveBeenCalled()
+    fireEvent.click(within(confirmation).getByRole('button', { name: /confirm identity change/i }))
+    expect((await screen.findByRole('alert')).textContent).toMatch(/synthetic-denial/)
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(accessManagementApi.updateUser).toHaveBeenCalledWith(user.objectId, { expectedVersion: 4, isActive: true })
+    expect(screen.getByRole('button', { name: /reactivate identity/i })).toBeTruthy()
   })
 
   it('saves profile presentation details separately from access', async () => {

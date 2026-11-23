@@ -15,6 +15,8 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using TalentMatch.Domain.Entities;
+using TalentMatch.Domain.Interfaces;
+using TalentMatch.Application.Common.Interfaces;
 using TalentMatch.Infrastructure.Persistence;
 
 namespace TalentMatch.Web.Tests;
@@ -39,6 +41,74 @@ public sealed class OrganizationEndpointsTests :
     public OrganizationEndpointsTests(OrganizationFactory factory)
     {
         _factory = factory;
+    }
+
+    [Fact]
+    public async Task ComputedGlobalAdmin_WithoutPersonalGrant_ManagesForeignOrganizationThenFallsBackToExactScope()
+    {
+        using var factory = new EntraAuthEndpointsTests.EntraAuthFactory { GroupMode = true };
+        using var client = factory.CreateClient();
+        client.DefaultRequestHeaders.Add("X-Test-Auth", "token-admin");
+        await GroupAdminCapabilityTests.SeedForeignAsync(factory);
+        var path = $"/api/organizations/{GroupAdminCapabilityTests.ForeignOrg}/departments";
+        (await client.PostAsJsonAsync(path, new { name = "New" })).StatusCode.Should().Be(HttpStatusCode.Created);
+        (await client.PatchAsJsonAsync(
+            $"{path}/{GroupAdminCapabilityTests.ForeignDept}", new { organizationId = OrganizationId, name = "Moved" }))
+            .StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        factory.GroupMembers.Remove(GroupAdminRevocationTests.Actor);
+        (await client.PostAsJsonAsync(path, new { name = "Denied" })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        var response = await client.GetAsync("/api/auth/me");
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+        body.GetProperty("globalRole").ValueKind.Should().Be(JsonValueKind.Null);
+        body.GetProperty("authorizations").EnumerateArray().Should().ContainSingle(
+            item => item.GetProperty("role").GetString() == "recruiter");
+    }
+
+    [Fact]
+    public async Task RegisterMembership_DisabledIdentity_CannotAcquireActiveAccess()
+    {
+        await _factory.ResetAsync();
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            (await db.Users.SingleAsync(user => user.Id == TargetObjectId)).IsActive = false;
+            await db.SaveChangesAsync();
+        }
+        using var client = CreateClient("admin");
+        var response = await client.PostAsJsonAsync($"/api/organizations/{OrganizationId}/memberships", new
+        {
+            userObjectId = TargetObjectId, departmentIds = new[] { DepartmentId },
+            defaultDepartmentId = DepartmentId,
+        });
+        await AssertErrorAsync(response, HttpStatusCode.Conflict, "version_conflict");
+    }
+
+    [Fact]
+    public async Task RetireDepartment_ActiveNonDefaultMembership_RemainsInUse()
+    {
+        await _factory.ResetAsync();
+        using var client = CreateClient("admin");
+        var response = await client.PatchAsJsonAsync(
+            $"/api/organizations/{OrganizationId}/departments/{ReplacementDepartmentId}", new { status = "retired" });
+        await AssertErrorAsync(response, HttpStatusCode.Conflict, "version_conflict");
+    }
+
+    [Fact]
+    public async Task RemovingDepartmentMembership_WhileRoleStillUsesIt_RollsBackDefaultAndVersion()
+    {
+        await _factory.ResetAsync();
+        using var client = CreateClient("admin");
+        var response = await client.PostAsJsonAsync($"/api/organizations/{OrganizationId}/memberships", new {
+            userObjectId = TargetObjectId, departmentIds = new[] { ReplacementDepartmentId },
+            defaultDepartmentId = ReplacementDepartmentId,
+        });
+        await AssertErrorAsync(response, HttpStatusCode.Conflict, "version_conflict");
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        (await db.Users.SingleAsync(user => user.Id == TargetObjectId)).AuthorizationVersion.Should().Be(0);
+        (await db.DepartmentMemberships.CountAsync(item => item.UserId == TargetObjectId && item.Status == "active"))
+            .Should().Be(2);
     }
 
     [Fact]
@@ -176,7 +246,7 @@ public sealed class OrganizationEndpointsTests :
             $"/api/organizations/{OtherOrganizationId}/departments/{OtherDepartmentId}",
             new { status = "retired" });
 
-        await AssertErrorAsync(response, HttpStatusCode.Conflict, "conflict");
+        await AssertErrorAsync(response, HttpStatusCode.Conflict, "version_conflict");
         await using var scope = _factory.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         (await db.Departments.SingleAsync(item => item.Id == OtherDepartmentId)).Status.Should().Be("active");
@@ -193,7 +263,7 @@ public sealed class OrganizationEndpointsTests :
             $"/api/organizations/{OrganizationId}/departments/{DepartmentId}",
             new { status = "retired" });
 
-        await AssertErrorAsync(response, HttpStatusCode.Conflict, "conflict");
+        await AssertErrorAsync(response, HttpStatusCode.Conflict, "version_conflict");
         await using var scope = _factory.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         (await db.Departments.SingleAsync(item => item.Id == DepartmentId)).Status.Should().Be("active");
@@ -396,9 +466,13 @@ public sealed class OrganizationEndpointsTests :
                     ["ENTRA_STACK_A_CLIENT_ID"] = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
                     ["ENTRA_STACK_B_CLIENT_ID"] = "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
                     ["ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID"] = AdminObjectId,
+                    ["ENTRA_ADMIN_ENVIRONMENT_KEY"] = "synthetic-test",
+                    ["ENTRA_ADMIN_SQL_TARGET_KEY"] = "synthetic-sql",
                 }));
             builder.ConfigureServices(services =>
             {
+                services.AddSingleton<IDirectoryAdministrationEvidenceProvider>(
+                    new EntraAuthEndpointsTests.EntraAuthFactory.SyntheticDirectoryProvider([]));
                 services.RemoveAll<DbContextOptions<AppDbContext>>();
                 _connection = new SqliteConnection("Data Source=:memory:");
                 _connection.Open();
@@ -447,12 +521,13 @@ public sealed class OrganizationEndpointsTests :
             if (string.IsNullOrWhiteSpace(scenario))
                 return Task.FromResult(AuthenticateResult.NoResult());
 
-            var objectId = scenario == "organization-admin" ? OrganizationAdminObjectId : AdminObjectId;
+            var objectId = Request.Headers["X-Test-ObjectId"].FirstOrDefault()
+                ?? (scenario == "organization-admin" ? OrganizationAdminObjectId : AdminObjectId);
             var claims = new List<Claim>
             {
-                new("tid", TenantId),
+                new("tid", scenario == "wrong-tenant" ? "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee" : TenantId),
                 new("oid", objectId),
-                new("iat", DateTimeOffset.UtcNow.AddMinutes(-1).ToUnixTimeSeconds().ToString()),
+                new("iat", DateTimeOffset.UtcNow.AddMinutes(scenario == "stale" ? -16 : -1).ToUnixTimeSeconds().ToString()),
                 new("scp", "access_as_user"),
                 new("azp", "dddddddd-dddd-4ddd-8ddd-dddddddddddd"),
                 new("preferred_username", $"{scenario}@example.com"),
@@ -489,6 +564,14 @@ public sealed class OrganizationEndpointsTests :
         db.AddRange(organizations);
         db.AddRange(departments);
         db.AddRange(users);
+        await db.SaveChangesAsync();
+        db.SystemAdministrationConfigurations.Add(new SystemAdministrationConfiguration
+        {
+            EnvironmentKey = "synthetic-test", SqlTargetKey = "synthetic-sql", TenantId = TenantId,
+            Mode = "individual", LegacyIndividualObjectId = AdminObjectId,
+            InitialOrganizationId = OrganizationId, InitialDepartmentId = DepartmentId,
+            AuthorityVersion = 1, CommittedBy = "test", CommittedAt = DateTime.UtcNow,
+        });
         await db.SaveChangesAsync();
 
         var adminDepartmentMembership = CreateDepartmentMembership(AdminObjectId, DepartmentId);

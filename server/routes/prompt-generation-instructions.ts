@@ -6,7 +6,7 @@ import { promptRepo } from '../storage/repos/index.js'
 import { resolveSupportedReasoningProfile } from '../services/reasoning-models.js'
 
 function isAdmin(req: AuthenticatedRequest): boolean {
-  return req.authorizationContext?.globalRole === 'admin' || req.user?.role === 'admin'
+  return req.authorizationContext ? req.authorizationContext.globalRole === 'admin' : req.user?.role === 'admin'
 }
 
 export function createPromptGenerationInstructionsRouter() {

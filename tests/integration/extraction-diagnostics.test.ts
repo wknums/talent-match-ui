@@ -30,6 +30,7 @@ afterEach(async () => {
 beforeEach(() => {
   vi.spyOn(userRepo, 'getAll').mockResolvedValue([])
   vi.spyOn(jobRepo, 'getJobStats').mockResolvedValue(stats)
+  vi.spyOn(jobRepo, 'getLatestApprovedConfig').mockResolvedValue(undefined)
 })
 
 function sampleJob(extractionId = 'extract-1'): Job {

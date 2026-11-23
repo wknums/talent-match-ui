@@ -88,3 +88,19 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
+variable "system_admin_group_object_id" {
+  type    = string
+  default = ""
+}
+variable "administration_stage" {
+  type    = string
+  default = "prepare"
+}
+variable "prior_admin_object_id" {
+  type    = string
+  default = ""
+}
+variable "prior_admin_login" {
+  type    = string
+  default = ""
+}

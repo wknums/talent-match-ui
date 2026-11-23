@@ -68,23 +68,28 @@ locals {
 module "stack_b" {
   source = "../../modules/stack-b"
 
-  environment                    = var.environment
-  location                       = var.location
-  resource_group_name            = var.resource_group_name
-  project_name                   = var.project_name
-  app_name_infix                 = var.stack_b_app_name_infix
-  app_service_plan_id            = var.app_service_plan_id
-  identity_id                    = var.identity_id
-  identity_client_id             = var.identity_client_id
-  key_vault_uri                  = var.key_vault_uri
-  microsoft365_source_client_id  = var.microsoft365_source_client_id
-  sql_server_fqdn                = var.sql_server_fqdn
-  sql_database_name              = var.sql_database_name
-  apim_gateway_url               = var.apim_gateway_url
-  app_insights_connection_string = var.app_insights_connection_string
-  use_key_vault_secret_refs      = var.use_key_vault_secret_refs
-  awr_api_key                    = var.awr_api_key
-  extra_app_settings             = local.stack_b_runtime_app_settings
+  environment                        = var.environment
+  location                           = var.location
+  resource_group_name                = var.resource_group_name
+  project_name                       = var.project_name
+  app_name_infix                     = var.stack_b_app_name_infix
+  app_service_plan_id                = var.app_service_plan_id
+  identity_id                        = var.identity_id
+  identity_client_id                 = var.identity_client_id
+  key_vault_uri                      = var.key_vault_uri
+  microsoft365_source_client_id      = var.microsoft365_source_client_id
+  sql_server_fqdn                    = var.sql_server_fqdn
+  sql_database_name                  = var.sql_database_name
+  apim_gateway_url                   = var.apim_gateway_url
+  app_insights_connection_string     = var.app_insights_connection_string
+  use_key_vault_secret_refs          = var.use_key_vault_secret_refs
+  awr_api_key                        = var.awr_api_key
+  extra_app_settings                 = local.stack_b_runtime_app_settings
+  entra_system_admin_group_object_id = var.entra_system_admin_group_object_id
+  entra_bootstrap_organization_name  = var.entra_bootstrap_organization_name
+  entra_bootstrap_department_name    = var.entra_bootstrap_department_name
+  entra_admin_environment_key        = var.entra_admin_environment_key
+  entra_admin_sql_target_key         = var.entra_admin_sql_target_key
 
   virtual_network_subnet_id = var.integration_subnet_id != "" ? var.integration_subnet_id : null
   allowed_ips               = var.allowed_ips

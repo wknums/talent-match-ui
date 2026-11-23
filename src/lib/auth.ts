@@ -3,9 +3,34 @@ import { realAPI } from '@/lib/api-real'
 
 const rolePriority: UserRole[] = ['admin', 'organization_admin', 'recruiter', 'business_panel']
 
+/** Presentation expiry only: never renew authority locally or persist a token/role. */
+export function watchAuthorizationDeadline(validUntil: string, expired: () => void): () => void {
+  const deadline = Date.parse(validUntil)
+  let active = true
+  let timer: ReturnType<typeof setTimeout>
+  const check = () => {
+    if (!active) return
+    clearTimeout(timer)
+    const remaining = deadline - Date.now()
+    if (!Number.isFinite(remaining) || remaining <= 0) {
+      active = false
+      expired()
+    } else timer = setTimeout(check, Math.min(remaining, 2_147_483_647))
+  }
+  timer = setTimeout(check, Number.isFinite(deadline) ? Math.max(0, Math.min(deadline - Date.now(), 2_147_483_647)) : 0)
+  if (typeof window !== 'undefined') window.addEventListener('focus', check)
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', check)
+  return () => {
+    active = false
+    clearTimeout(timer)
+    if (typeof window !== 'undefined') window.removeEventListener('focus', check)
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', check)
+  }
+}
+
 export function authorizationContextToUser(context: AuthorizationContext): User {
   const role = context.globalRole
-    ?? rolePriority.find((candidate) => context.authorizations.some((authorization) => authorization.role === candidate))
+    ?? rolePriority.find((candidate) => candidate !== 'admin' && context.authorizations.some((authorization) => authorization.role === candidate))
     ?? 'business_panel'
   const department = context.memberships
     .map((membership) => membership.departments.find(

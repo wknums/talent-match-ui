@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createLegacyConversionProposal, projectDesiredCriteria, projectLegacyRubric, projectMustHaves } from '../../server/services/rubric-conversion'
+import { createLegacyConversionProposal, parseRubricEnvelope, projectDesiredCriteria, projectLegacyRubric, projectMustHaves } from '../../server/services/rubric-conversion'
 
 describe('Stack A rubric conversion', () => {
   it('creates a reviewable legacy conversion proposal', () => {
@@ -18,5 +18,12 @@ describe('Stack A rubric conversion', () => {
     expect(projectLegacyRubric(proposal)).toHaveLength(2)
     expect(projectMustHaves(proposal)).toHaveLength(2)
     expect(projectDesiredCriteria(proposal)).toHaveLength(1)
+  })
+
+  it('rejects ambiguous or malformed stored itemized rubrics instead of interpreting them inconsistently', () => {
+    expect(() => parseRubricEnvelope('{"schemaVersion":"rubric-v2","SchemaVersion":"rubric-v3","categories":[],"items":[]}'))
+      .toThrow(/ambiguous rubric property/i)
+    expect(() => parseRubricEnvelope('{"SchemaVersion":"rubric-v2","Categories":[],"Items":null}'))
+      .toThrow(/categories and items arrays/i)
   })
 })

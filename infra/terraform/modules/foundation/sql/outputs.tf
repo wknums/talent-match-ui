@@ -22,3 +22,7 @@ output "database_name" {
   description = "SQL Database name"
   value       = var.reuse ? data.azurerm_mssql_database.existing[0].name : azurerm_mssql_database.main[0].name
 }
+output "directory_resolution_principal_id" {
+  description = "Server identity for external workload-principal resolution; no directory consent is granted"
+  value       = var.reuse ? try(data.azurerm_mssql_server.existing[0].identity[0].principal_id, "") : azurerm_mssql_server.main[0].identity[0].principal_id
+}

@@ -99,6 +99,7 @@ beforeEach(() => {
   vi.spyOn(jobRepo, 'getByDepartment').mockResolvedValue([])
   vi.spyOn(jobRepo, 'getByScope').mockResolvedValue([])
   vi.spyOn(jobRepo, 'getById').mockResolvedValue(undefined)
+  vi.spyOn(jobRepo, 'getLatestApprovedConfig').mockResolvedValue(undefined)
   vi.spyOn(jobRepo, 'isValidScope').mockResolvedValue(true)
   vi.spyOn(jobRepo, 'create').mockResolvedValue(undefined)
   vi.spyOn(jobRepo, 'addConfigVersion').mockResolvedValue(undefined)
@@ -174,6 +175,30 @@ describe('Stack A normalized job scope', () => {
 })
 
 describe('Stack A scope-specific job authorization', () => {
+  it('computed global Admin reads a foreign valid job without a scoped grant', async () => {
+    vi.mocked(jobRepo.getById).mockResolvedValue(job('foreign', otherOrganizationId, otherDepartmentId))
+    const request = await createServer('admin')
+    const response = await request('/api/jobs/foreign')
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({ jobId: 'foreign', organizationId: otherOrganizationId })
+  })
+
+  it('computed global Admin still rejects an invalid stored parent/department pair', async () => {
+    vi.mocked(jobRepo.getById).mockResolvedValue(job('invalid', organizationId, otherDepartmentId))
+    vi.mocked(jobRepo.isValidScope).mockResolvedValue(false)
+    const request = await createServer('admin')
+    const response = await request('/api/jobs/invalid')
+    expect(response.status).toBe(403)
+    expect(await response.json()).toMatchObject({ error: 'invalid_job_scope' })
+  })
+
+  it('an analytics viewer reads but never mutates its exact department', async () => {
+    vi.mocked(jobRepo.getById).mockResolvedValue(job('visible'))
+    const request = await createServer('business_panel')
+    expect((await request('/api/jobs/visible')).status).toBe(200)
+    expect((await request('/api/jobs/visible', { method: 'DELETE' })).status).toBe(403)
+  })
+
   it('lists only jobs in a Recruiter exact organization/department scope', async () => {
     const visible = job('visible')
     const sameDepartmentNameInOtherOrganization = job('other-org', otherOrganizationId, otherDepartmentId)

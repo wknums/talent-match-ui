@@ -21,6 +21,46 @@ const collectReconciledColumns = (source: string) => {
 }
 
 describe('Azure SQL authorization aggregate schema', () => {
+  it('defines one committed mode-specific authority per environment, tenant and SQL target', () => {
+    expect(schema).toContain('CREATE TABLE [talentmatch].SystemAdministrationConfigurations')
+    expect(schema).toMatch(/UNIQUE\s*\(EnvironmentKey,\s*TenantId,\s*SqlTargetKey\)/)
+    expect(schema).toMatch(/Mode = 'group' AND GroupObjectId IS NOT NULL AND LegacyIndividualObjectId IS NULL AND SystemRoleGroupMappingId IS NOT NULL/)
+    expect(schema).toMatch(/Mode = 'individual' AND GroupObjectId IS NULL AND LegacyIndividualObjectId IS NOT NULL AND SystemRoleGroupMappingId IS NULL/)
+    expect(schema).toMatch(/FOREIGN KEY\s*\(InitialDepartmentId,\s*InitialOrganizationId\)\s*REFERENCES \[talentmatch\]\.Departments\s*\(Id,\s*OrganizationId\)/)
+    expect(schema).toMatch(/AuthorityVersion\s+INT\s+NOT NULL/)
+  })
+
+  it('rejects ambiguous or blank legacy job scope and publishes a validated composite scope constraint', () => {
+    expect(columnUpgrades).toMatch(/THROW 51000, '.*explicit.*scope/i)
+    expect(columnUpgrades).toContain('CK_Jobs_AuthorizationScope')
+    expect(columnUpgrades).toMatch(/FOREIGN KEY\s*\(DepartmentId,\s*OrganizationId\)/)
+  })
+
+  it('persists fenced transitions, server receipts and ownership provenance without bearer material', () => {
+    for (const table of ['AdministrationTransitions', 'VerificationReceipts', 'ManagedGrantProvenance']) {
+      expect(schema).toContain(`CREATE TABLE [talentmatch].${table}`)
+    }
+    for (const column of ['DesiredFingerprint', 'LeaseOwner', 'LeaseExpiresAt', 'FencingToken',
+      'CandidateVersion', 'ExternalOperations', 'ManagementSource', 'OriginatingTransitionId',
+      'EvidenceExpiresAt', 'CapabilityInventoryVersion', 'PrincipalObjectId', 'PrincipalSid']) {
+      expect(schema).toContain(column)
+    }
+    expect(schema).toMatch(/CREATE UNIQUE INDEX UX_AdministrationTransitions_LiveTarget/)
+    expect(schema).toContain('UX_AdministrationTransitions_Fingerprint')
+    expect(schema).not.toMatch(/(?:AccessToken|RefreshToken|RawClaims)\s+(?:NVARCHAR|VARCHAR)/i)
+  })
+
+  it('upgrades mapping purpose and assignment provenance before dependent batches', () => {
+    for (const [table, column] of [
+      ['RoleGroupMappings', 'Purpose'], ['RoleAssignments', 'ManagementSource'],
+      ['RoleAssignments', 'ManagedTransitionId'],
+    ]) {
+      expect(collectReconciledColumns(columnUpgrades).get(table)?.has(column), `${table}.${column}`).toBe(true)
+    }
+    expect(schema).toMatch(/WHERE Status = 'active' AND Source = 'group' AND RoleGroupMappingId IS NOT NULL/)
+    expect(schema).toMatch(/Source IN \('group', 'delegated', 'bootstrap'\)/)
+  })
+
   it('adds an optimistic authorization version to Entra users', () => {
     expect(schema).toMatch(/AuthorizationVersion\s+INT\s+NOT NULL\s+DEFAULT\s+0/i)
   })
@@ -101,7 +141,7 @@ describe('Azure SQL authorization aggregate schema', () => {
     expect(stackAUpgrades).toBeLessThan(stackALoop)
 
     const stackBUpgrades = stackBBootstrap.indexOf('foreach (var upgrade in preBatchUpgrades)')
-    const stackBLoop = stackBBootstrap.indexOf('foreach (var batch in batches)')
+    const stackBLoop = stackBBootstrap.indexOf('foreach (var batch in batches')
     expect(stackBUpgrades).toBeGreaterThan(-1)
     expect(stackBUpgrades).toBeLessThan(stackBLoop)
   })

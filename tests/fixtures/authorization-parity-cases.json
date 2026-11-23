@@ -151,6 +151,71 @@
       }
     }
   },
+  "administrationAmendment": {
+    "schemaVersion": 1,
+    "capabilityInventoryVersion": "admin-capabilities-v1",
+    "description": "Synthetic inputs executed by both real HTTP hosts over isolated SQLite. Results are compared, never copied from these expectations.",
+    "requirements": ["FR-001", "FR-005", "FR-022", "FR-052", "FR-053", "FR-054", "FR-055", "FR-056", "FR-057", "FR-058", "FR-059", "FR-060", "FR-061", "FR-062", "FR-063", "FR-064", "FR-065", "FR-066", "SC-004"],
+    "configurations": {
+      "committedIndividual": { "mode": "individual", "principal": "legacyAdmin", "authorityVersion": 1 },
+      "committedGroup": { "mode": "group", "principal": "selectedGroup", "authorityVersion": 2 },
+      "pendingGroup": { "mode": "group", "principal": "replacementGroup", "candidateVersion": 3, "productionAuthorityGranted": false },
+      "pendingIndividualRollback": { "mode": "individual", "principal": "legacyOutsideGroup", "candidateVersion": 4, "productionAuthorityGranted": false }
+    },
+    "capabilities": [
+      { "id": "settings", "stackA": "server/routes/upload-settings.ts", "stackB": "dotnet/src/Web.Server/Endpoints/UploadSettingsEndpoints.cs", "uiA": "src/App.tsx", "uiB": "dotnet/src/Web.Client/Pages/UploadSettings.razor" },
+      { "id": "extraction", "stackA": "server/routes/extraction-instructions.ts", "stackB": "dotnet/src/Web.Server/Endpoints/ExtractionInstructionEndpoints.cs", "uiA": "src/App.tsx", "uiB": "dotnet/src/Web.Client/Pages/ExtractionInstructions.razor" },
+      { "id": "prompt-generation", "stackA": "server/routes/prompt-generation-instructions.ts", "stackB": "dotnet/src/Web.Server/Endpoints/PromptEndpoints.cs", "uiA": "src/App.tsx", "uiB": "dotnet/src/Web.Client/Pages/ScoringPromptGeneration.razor" },
+      { "id": "job-prompts", "stackA": "server/routes/prompts.ts", "stackB": "dotnet/src/Web.Server/Endpoints/PromptEndpoints.cs" },
+      { "id": "reasoning-models", "stackA": "server/routes/reasoning-models.ts", "stackB": "dotnet/src/Web.Server/Endpoints/PromptEndpoints.cs" },
+      { "id": "access-management", "stackA": "server/routes/access-management.ts", "stackB": "dotnet/src/Web.Server/Endpoints/AccessManagementEndpoints.cs", "uiA": "src/App.tsx", "uiB": "dotnet/src/Web.Client/Pages/UserAdministration.razor" },
+      { "id": "simple-users", "stackA": "server/routes/users.ts", "stackB": "dotnet/src/Web.Server/Endpoints/UsersEndpoints.cs", "mode": "simple" },
+      { "id": "organizations", "stackA": "server/routes/organizations.ts", "stackB": "dotnet/src/Web.Server/Endpoints/OrganizationEndpoints.cs", "uiA": "src/App.tsx", "uiB": "dotnet/src/Web.Client/Pages/OrganizationAdmin.razor" },
+      { "id": "jobs", "stackA": "server/routes/jobs.ts", "stackB": "dotnet/src/Web.Server/Endpoints/JobsEndpoints.cs", "handler": "dotnet/src/Application/Jobs/JobAuthorization.cs" },
+      { "id": "applications", "stackA": "server/routes/applications.ts", "stackB": "dotnet/src/Web.Server/Endpoints/ApplicationsEndpoints.cs" },
+      { "id": "uploads", "stackA": "server/routes/uploads.ts", "stackB": "dotnet/src/Web.Server/Endpoints/UploadEndpoints.cs" },
+      { "id": "analytics", "stackA": "server/routes/stats.ts", "stackB": "dotnet/src/Web.Server/Endpoints/AnalyticsEndpoints.cs", "handler": "dotnet/src/Application/Analytics/Queries/GetDepartmentAnalyticsQuery.cs" },
+      { "id": "stats", "stackA": "server/routes/stats.ts", "stackB": "dotnet/src/Web.Server/Endpoints/StatsEndpoints.cs" },
+      { "id": "audit", "stackA": "server/routes/audit.ts", "stackB": "dotnet/src/Web.Server/Endpoints/StatsEndpoints.cs" },
+      { "id": "dlq-operations", "stackA": "server/routes/dlq.ts", "stackB": "dotnet/src/Web.Server/Endpoints/DlqEndpoints.cs", "uiB": "dotnet/src/Web.Client/Pages/FailureQueue.razor" },
+      { "id": "llm-proxy", "stackA": "server/routes/llm.ts", "stackB": "dotnet/src/Web.Server/Program.cs", "stackBExposure": "not-registered" },
+      { "id": "shell-destinations", "stackA": "src/App.tsx", "stackB": "dotnet/src/Web.Client/Layout/NavMenu.razor" },
+      { "id": "navigation-audit", "stackB": "dotnet/src/Web.Server/Endpoints/NavigationAuditEndpoints.cs", "handler": "dotnet/src/Web.Client/Services/NavigationShellState.cs" },
+      { "id": "bulk-scoring-operations", "stackB": "dotnet/src/Web.Server/Endpoints/BulkScoringRequestsEndpoints.cs", "separateSourceConsentRequired": true },
+      { "id": "source-connections", "stackB": "dotnet/src/Web.Server/Endpoints/SourceConnectionsEndpoints.cs", "separateSourceConsentRequired": true }
+    ],
+    "cases": [
+      { "id": "group-unknown", "configuration": "committedGroup", "profile": "unknown", "directory": "enabledDirectMember", "expected": "automaticContextAndGlobalAdmin" },
+      { "id": "group-pending", "configuration": "committedGroup", "profile": "pending", "directory": "enabledDirectMember", "expected": "automaticContextAndGlobalAdmin" },
+      { "id": "group-preexisting", "configuration": "committedGroup", "profile": "scoped", "directory": "enabledDirectMember", "expected": "preserveDefaultsAndScopedGrants" },
+      { "id": "group-local-disabled", "configuration": "committedGroup", "profile": "disabled", "directory": "enabledDirectMember", "expected": "identity_disabled" },
+      { "id": "group-directory-disabled", "configuration": "committedGroup", "profile": "active", "directory": "disabledDirectMember", "expected": "identity_disabled" },
+      { "id": "group-removed", "configuration": "committedGroup", "profile": "scopedWithLegacyAdmin", "directory": "enabledNonMember", "expected": "independentScopedOnly" },
+      { "id": "group-overage", "configuration": "committedGroup", "profile": "unknown", "directory": "enabledDirectMember", "token": "overageUntrustedUrl", "expected": "automaticContextAndGlobalAdmin" },
+      { "id": "group-incomplete", "configuration": "committedGroup", "profile": "legacyAdmin", "directory": "partial", "expected": "group_evidence_unavailable" },
+      { "id": "group-expired", "configuration": "committedGroup", "profile": "active", "directory": "expired", "expected": "group_evidence_unavailable" },
+      { "id": "group-mixed", "configuration": "committedGroup", "profile": "active", "directory": "mixedProhibitedMember", "expected": "admin_group_invalid" },
+      { "id": "group-generation-race", "configuration": "committedGroup", "profile": "unknown", "directory": "priorGeneration", "expected": "rejectAndReevaluate" },
+      { "id": "group-candidate-isolation", "configuration": "pendingGroup", "profile": "active", "directory": "enabledDirectMember", "expected": "receiptOnlyNoProductionAuthority" },
+      { "id": "individual-rollback-outside-group", "configuration": "pendingIndividualRollback", "profile": "legacyOutsideGroup", "directory": "enabledWorkforceWithDirectAdminAndCandidateBootstrap", "expected": "receiptOnlyNoProductionAuthority" },
+      { "id": "individual-rollback-missing-role", "configuration": "pendingIndividualRollback", "profile": "legacyOutsideGroup", "directory": "enabledWorkforceWithoutDirectAdmin", "expected": "denyNoFallback" },
+      { "id": "legacy-unchanged", "configuration": "committedIndividual", "profile": "legacyAdmin", "directory": "enabledWorkforceWithDirectAdminAndBootstrap", "expected": "legacyIndividualAdmin" },
+      { "id": "scoped-organization-admin", "configuration": "committedGroup", "profile": "organization_admin", "directory": "enabledNonMember", "expected": "independentScopedOnly" },
+      { "id": "scoped-analytics", "configuration": "committedGroup", "profile": "business_panel", "directory": "enabledNonMember", "expected": "independentScopedOnly" },
+      { "id": "scoped-revoked", "configuration": "committedGroup", "profile": "revoked", "directory": "enabledNonMember", "expected": "assignment_missing" },
+      { "id": "scoped-invalid-default", "configuration": "committedGroup", "profile": "invalidDefault", "directory": "enabledNonMember", "expected": "membership_missing" },
+      { "id": "candidate-prepared", "configuration": "pendingGroup", "profile": "unknown", "directory": "enabledDirectMember", "phase": "prepared", "expected": "administration_transition_conflict" },
+      { "id": "candidate-failed", "configuration": "pendingGroup", "profile": "unknown", "directory": "enabledDirectMember", "phase": "failed", "expected": "administration_transition_conflict" },
+      { "id": "candidate-retiring", "configuration": "pendingGroup", "profile": "unknown", "directory": "enabledDirectMember", "phase": "retiring", "expected": "administration_transition_conflict" },
+      { "id": "candidate-interrupted-rollback", "configuration": "pendingIndividualRollback", "profile": "legacyOutsideGroup", "directory": "enabledWorkforceWithDirectAdminAndCandidateBootstrap", "phase": "rollback_pending", "expected": "administration_transition_conflict" },
+      { "id": "group-generation-advanced", "configuration": "committedGroup", "profile": "unknown", "directory": "enabledDirectMember", "generation": 3, "expected": "automaticContextAndGlobalAdmin" }
+    ],
+    "migrationStates": {
+      "before": { "provider": "entra", "isActive": false, "authorizationVersion": 6, "validDefault": "existingDefault", "scopedGrants": ["orgARecruiter", "orgBViewer"], "workloads": "preserved" },
+      "after": { "provider": "entra", "isActive": false, "authorizationVersion": 6, "validDefault": "existingDefault", "scopedGrants": ["orgARecruiter", "orgBViewer"], "workloads": "preserved", "personalSystemGroupRows": 0 },
+      "ambiguousLegacyScope": "stopReadinessWithoutGuessing"
+    }
+  },
   "cases": [
     {
       "id": "auth-assigned-explicit-default-and-version",

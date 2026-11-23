@@ -27,6 +27,7 @@ load_env_file "$ENV_FILE"
 validate_deployment_target stack-b
 validate_required "RESOURCE_GROUP" "AZURE_SUBSCRIPTION_ID"
 validate_azure_context
+require_administration_orchestrator
 
 if [[ ! -f "$ARTIFACT_PATH" ]]; then
   log_fatal "Artifact not found: $ARTIFACT_PATH"
@@ -41,6 +42,11 @@ fi
 
 if [[ -z "$STACK_B_APP_NAME" ]]; then
   log_fatal "Failed to resolve Stack B app name; set STACK_B_APP_NAME or initialize the Terraform state"
+fi
+if [[ "${APP_AUTH_MODE:-simple}" == entra ]]; then
+  artifact_contract="$(unzip -p "$ARTIFACT_PATH" wwwroot/build-info.json | node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>process.stdout.write(JSON.parse(s).administrationContract??""))')"
+  [[ "$artifact_contract" == shared-authority-v1 ]] || log_fatal "Artifact lacks the shared-authority-v1 contract; rebuild before deployment."
+  validate_runtime_administration_settings b "$STACK_B_APP_NAME"
 fi
 
 latest_deployment_received_at() {

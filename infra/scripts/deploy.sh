@@ -39,6 +39,21 @@ validate_enum "TARGET" "shared-only" "stack-a" "stack-b" "stack-b-only" "both"
 load_env_file "$ENV_FILE"
 validate_deployment_target "$TARGET"
 validate_azure_context
+select_administration_principal
+if [[ "${APP_AUTH_MODE:-simple}" == entra ]]; then
+  # One positional entry point for group selection and explicit individual
+  # rollback. The coordinator owns the whole-transition lease, including the
+  # existing Terraform/package operations; do not enter the unfenced legacy
+  # provisioning path below.
+  export ENTRA_DEPLOY_ENV_FILE="$ENV_FILE" ENTRA_DEPLOY_TF_ENVIRONMENT="$TF_ENVIRONMENT" ENTRA_DEPLOY_TARGET="$TARGET"
+  if [[ "$ACTION" == apply ]]; then
+    node "$(to_native_script_path "$SCRIPT_DIR/reconcile-entra-administration.mjs")" apply
+    exit $?
+  fi
+  # Read-only evidence collection. No Terraform initialization/import or state write.
+  node "$(to_native_script_path "$SCRIPT_DIR/reconcile-entra-administration.mjs")" preflight
+  exit 0
+fi
 
 # Ensure secrets are not echoed
 set +x  # Disable trace mode if it was enabled
@@ -91,6 +106,8 @@ case "$TARGET" in
 esac
 
 capture_shared_outputs() {
+  export TF_VAR_entra_admin_environment_key="${ENTRA_ADMIN_ENVIRONMENT_KEY:-$(get_terraform_output "$TF_LIVE_DIR/shared" "entra_admin_environment_key")}"
+  export TF_VAR_entra_admin_sql_target_key="${ENTRA_ADMIN_SQL_TARGET_KEY:-$(get_terraform_output "$TF_LIVE_DIR/shared" "entra_admin_sql_target_key")}"
   export TF_VAR_app_service_plan_id="$(get_terraform_output "$TF_LIVE_DIR/shared" "app_service_plan_id")"
   export TF_VAR_sql_server_fqdn="$(get_terraform_output "$TF_LIVE_DIR/shared" "sql_server_fqdn")"
   export TF_VAR_sql_database_name="$(get_terraform_output "$TF_LIVE_DIR/shared" "sql_database_name")"
@@ -164,6 +181,7 @@ if [[ "$DEPLOY_SHARED" == "true" ]]; then
       STACK_B_IDENTITY_NAME="${TF_VAR_identity_id_stack_b##*/}"
       export SQL_SERVER_FQDN="${TF_VAR_sql_server_fqdn}"
       export SQL_DATABASE_NAME="${TF_VAR_sql_database_name}"
+      export SQL_SERVER_IDENTITY_PRINCIPAL_ID="${SQL_SERVER_IDENTITY_PRINCIPAL_ID:-$(get_terraform_output "$TF_LIVE_DIR/shared" "sql_directory_resolution_principal_id")}"
       export STACK_A_IDENTITY_NAME
       export STACK_B_IDENTITY_NAME
 

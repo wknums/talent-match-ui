@@ -66,8 +66,12 @@ beforeEach(async () => {
   for (const table of ['PromptTestRuns', 'ScoringPrompts', 'PromptGenerationInstructions', 'Applications', 'JobConfigVersions', 'Jobs']) {
     await pool.request().query(`DELETE FROM ${table}`)
   }
-  await pool.request().query(`INSERT INTO Jobs (Id, Title, Department, PostingDate)
-    VALUES ('job-1', 'Engineer', 'Engineering', '2026-09-17')`)
+  await pool.request().query(`INSERT OR IGNORE INTO Organizations (Id,Name,UpdatedBy)
+    VALUES ('scoring-org','Synthetic scoring organization','test')`)
+  await pool.request().query(`INSERT OR IGNORE INTO Departments (Id,OrganizationId,Name,UpdatedBy)
+    VALUES ('scoring-dept','scoring-org','Engineering','test')`)
+  await pool.request().query(`INSERT INTO Jobs (Id, Title, Department, PostingDate,OrganizationId,DepartmentId)
+    VALUES ('job-1', 'Engineer', 'Engineering', '2026-09-17','scoring-org','scoring-dept')`)
   await repos.promptRepo.create(scoringPrompt())
   await repos.promptRepo.createTestRun(scoringTestRun())
   await repos.promptRepo.updateTestRun('test-1', {

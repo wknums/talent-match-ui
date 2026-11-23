@@ -15,6 +15,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using TalentMatch.Domain.Entities;
+using TalentMatch.Application.Common.Interfaces;
 using TalentMatch.Domain.Interfaces;
 using TalentMatch.Infrastructure.Persistence;
 
@@ -34,6 +35,7 @@ public sealed class EntraAccessManagementEndpointsTests :
     private const string OtherDepartmentId = "88888888-8888-4888-8888-888888888888";
     private const string AssignmentId = "99999999-9999-4999-8999-999999999999";
     private const string SimpleAdminId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    private const string SystemGroupId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
     private readonly EntraFactory _entraFactory;
     private readonly SimpleFactory _simpleFactory;
@@ -42,6 +44,22 @@ public sealed class EntraAccessManagementEndpointsTests :
     {
         _entraFactory = entraFactory;
         _simpleFactory = simpleFactory;
+    }
+
+    private sealed class SyntheticDirectoryProvider : IDirectoryAdministrationEvidenceProvider
+    {
+        public Task<DirectoryAdministrationEvidence> GetGroupEvidenceAsync(
+            DirectoryAdministrationEvidenceRequest request, CancellationToken cancellationToken = default)
+        {
+            var now = DateTime.UtcNow;
+            return Task.FromResult(new DirectoryAdministrationEvidence(request.TenantId, request.GroupObjectId,
+                request.AuthorityVersion, request.ActorObjectId, now.AddSeconds(-1), now, now.AddMinutes(3),
+                true, true, true, "Member", [AdminObjectId], [AdminObjectId]));
+        }
+
+        public Task<IndividualDirectoryAdministrationEvidence> GetIndividualEvidenceAsync(
+            IndividualDirectoryAdministrationEvidenceRequest request, CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("Scoped group fixture must not select individual authority.");
     }
 
     [Fact]
@@ -60,6 +78,9 @@ public sealed class EntraAccessManagementEndpointsTests :
         _entraFactory.Repository.LastActor.Should().NotBeNull();
         _entraFactory.Repository.LastActor!.ObjectId.Should().Be(AdminObjectId);
         _entraFactory.Repository.LastActor.GlobalAdmin.Should().BeTrue();
+        _entraFactory.Repository.LastActor.AdministrationProof.Should().NotBeNull();
+        _entraFactory.Repository.LastActor.AdministrationProof!.Source.Should().Be("system_group");
+        _entraFactory.Repository.LastActor.AdministrationProof.AuthorityVersion.Should().Be(3);
         _entraFactory.Repository.LastSearch.Should().Be(new EntraAccessSearch(
             "target", OrganizationId, "active", "next", 10));
         AssertCorrelation(response, _entraFactory.Repository.LastActor.CorrelationId);
@@ -104,15 +125,17 @@ public sealed class EntraAccessManagementEndpointsTests :
         AssertCorrelation(response, _entraFactory.Repository.LastActor!.CorrelationId);
     }
 
-    [Fact]
-    public async Task Patch_OrganizationAdmin_GlobalActivationChangeIsForbiddenWithSafeCorrelation()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Patch_OrganizationAdmin_GlobalActivationChangeIsForbiddenWithSafeCorrelation(bool isActive)
     {
         _entraFactory.Repository.Reset();
         var client = CreateEntraClient("organization-admin");
 
         var response = await client.PatchAsJsonAsync(
             $"/api/access-management/users/{TargetObjectId}",
-            new { expectedVersion = 0, isActive = false });
+            new { expectedVersion = 0, isActive });
 
         await AssertErrorAsync(response, HttpStatusCode.Forbidden, "forbidden");
         _entraFactory.Repository.UpdateCalls.Should().Be(0);
@@ -360,9 +383,14 @@ public sealed class EntraAccessManagementEndpointsTests :
                     ["APP_AUTH_MODE"] = "entra",
                     ["AZURE_TENANT_ID"] = TenantId,
                     ["ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID"] = AdminObjectId,
+                    ["ENTRA_ADMIN_ENVIRONMENT_KEY"] = "synthetic-environment",
+                    ["ENTRA_ADMIN_SQL_TARGET_KEY"] = "synthetic-sql",
+                    ["ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID"] = SystemGroupId,
                 }));
             builder.ConfigureServices(services =>
             {
+                services.RemoveAll<IDirectoryAdministrationEvidenceProvider>();
+                services.AddSingleton<IDirectoryAdministrationEvidenceProvider>(new SyntheticDirectoryProvider());
                 services.RemoveAll<DbContextOptions<AppDbContext>>();
                 services.RemoveAll<IEntraAccessManagementRepository>();
 
@@ -454,6 +482,14 @@ public sealed class EntraAccessManagementEndpointsTests :
 
     public sealed class RecordingRepository : IEntraAccessManagementRepository
     {
+        public Task<EntraAccessAggregate> ConvergeSystemAdministratorContextAsync(
+            ConvergeSystemAdministratorContext request, CancellationToken cancellationToken = default)
+        {
+            if (request.ObjectId != AdminObjectId || request.ExpectedAuthorityVersion != 3)
+                throw new InvalidOperationException("Unexpected synthetic group convergence request.");
+            return Task.FromResult(Aggregate());
+        }
+
         public AccessManagementActor? LastActor { get; private set; }
         public EntraAccessSearch? LastSearch { get; private set; }
         public PutEntraOrganizationAccess? LastPut { get; private set; }
@@ -582,8 +618,6 @@ public sealed class EntraAccessManagementEndpointsTests :
                 new("preferred_username", $"{scenario}@example.com"),
                 new("name", scenario),
             };
-            if (scenario == "admin")
-                claims.Add(new Claim("roles", "admin"));
 
             var principal = new ClaimsPrincipal(new ClaimsIdentity(claims, AuthenticationSchemeName));
             return Task.FromResult(AuthenticateResult.Success(
@@ -641,16 +675,20 @@ public sealed class EntraAccessManagementEndpointsTests :
         db.AddRange(
             CreateOrganizationMembership(AdminObjectId, adminDepartmentMembership.Id),
             CreateOrganizationMembership(OrganizationAdminObjectId, organizationAdminDepartmentMembership.Id));
+        var mapping = new RoleGroupMapping
+        {
+            TenantId = TenantId, GroupObjectId = SystemGroupId, Role = "admin", Purpose = "system_admin", UpdatedBy = "test",
+        };
+        db.RoleGroupMappings.Add(mapping);
+        db.SaveChanges();
+        db.SystemAdministrationConfigurations.Add(new SystemAdministrationConfiguration
+        {
+            EnvironmentKey = "synthetic-environment", TenantId = TenantId, SqlTargetKey = "synthetic-sql",
+            Mode = "group", GroupObjectId = SystemGroupId, SystemRoleGroupMappingId = mapping.Id,
+            InitialOrganizationId = OrganizationId, InitialDepartmentId = DepartmentId, AuthorityVersion = 3,
+            CommittedBy = "test", CommittedAt = DateTime.UtcNow,
+        });
         db.RoleAssignments.AddRange(
-            new RoleAssignment
-            {
-                UserId = AdminObjectId,
-                TenantId = TenantId,
-                UserObjectId = AdminObjectId,
-                Role = "admin",
-                Source = "bootstrap",
-                UpdatedBy = "test",
-            },
             new RoleAssignment
             {
                 UserId = OrganizationAdminObjectId,

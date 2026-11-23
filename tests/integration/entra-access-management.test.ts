@@ -57,6 +57,7 @@ function request(role: 'organization_admin' | 'recruiter' | 'business_panel' = '
 
 function repository(): EntraAccessManagementRepository {
   return {
+    convergeSystemAdministratorContext: vi.fn(),
     list: vi.fn(async () => ({ items: [target], nextCursor: null })),
     get: vi.fn(async () => target),
     updateUser: vi.fn(async () => ({ ...target, authorizationVersion: 1 })),
@@ -81,7 +82,7 @@ afterEach(async () => {
   await Promise.all(closeCallbacks.splice(0).map(close => close()))
 })
 
-async function createServer(repo = repository()) {
+async function createServer(repo = repository(), context: Record<string, unknown> = {}) {
   const app = express()
   app.use(express.json())
   app.use((req, _res, next) => {
@@ -90,6 +91,7 @@ async function createServer(repo = repository()) {
       objectId: actorObjectId,
       globalRole: 'admin',
       authorizations: [],
+      ...context,
     }
     next()
   })
@@ -106,6 +108,23 @@ async function createServer(repo = repository()) {
 }
 
 describe('Stack A Entra access-management authority and validation', () => {
+  it.each(['admin', 'unexpected'])('rejects unsupported scoped role %s before persistence', async role => {
+    const repo = repository()
+    const input = request()
+    input.roleAssignments = [{ role: role as any, departmentId: null }]
+    await expect(new EntraAccessManagementService(repo).putOrganizationAccess(actor(), targetObjectId, organizationId, input))
+      .rejects.toMatchObject({ code: 'invalid_scope' })
+    expect(repo.putOrganizationAccess).not.toHaveBeenCalled()
+  })
+
+  it('rejects invalid status filters and membership states', async () => {
+    const service = new EntraAccessManagementService(repository())
+    await expect(service.list(actor(), { status: 'unexpected' as any, limit: 25 })).rejects.toMatchObject({ code: 'invalid_scope' })
+    const input = request()
+    input.membership = { status: 'unexpected' as any, departmentIds: [], defaultDepartmentId: null }
+    input.roleAssignments = []
+    await expect(service.putOrganizationAccess(actor(), targetObjectId, organizationId, input)).rejects.toMatchObject({ code: 'invalid_scope' })
+  })
   it('converges a pending profile into an explicit-default organization aggregate', async () => {
     const repo = repository()
     const service = new EntraAccessManagementService(repo)
@@ -180,6 +199,36 @@ describe('Stack A Entra access-management authority and validation', () => {
 })
 
 describe('Stack A Entra access-management HTTP contract', () => {
+  it('passes only server-established computed proof for all five operations', async () => {
+    vi.stubEnv('ENTRA_ADMIN_ENVIRONMENT_KEY', 'synthetic-environment')
+    vi.stubEnv('ENTRA_ADMIN_SQL_TARGET_KEY', 'synthetic-sql')
+    try {
+      const validUntil = new Date(Date.now() + 180_000).toISOString()
+      const server = await createServer(repository(), {
+        authorizationVersion: 7, authorityVersion: 3, administrationMode: 'group',
+        adminEntitlement: { source: 'system_group', validUntil },
+      })
+      const root = `/api/access-management/users/${targetObjectId}`
+      const json = { 'Content-Type': 'application/json' }
+      const responses = await Promise.all([
+        server.request('/api/access-management/users'),
+        server.request(root),
+        server.request(root, { method: 'PATCH', headers: json, body: JSON.stringify({ expectedVersion: 0, isActive: true, globalAdmin: false }) }),
+        server.request(`${root}/organizations/${organizationId}`, { method: 'PUT', headers: json, body: JSON.stringify({ ...request(), administrationProof: { authorityVersion: 99 } }) }),
+        server.request(`${root}/organizations/${organizationId}/role-assignments/assignment-1?expectedVersion=0`, { method: 'DELETE' }),
+      ])
+      expect(responses.map(response => response.status)).toEqual([200, 200, 200, 200, 200])
+      for (const method of ['list', 'get', 'updateUser', 'putOrganizationAccess', 'revokeRole'] as const) {
+        expect(server.repo[method]).toHaveBeenCalledWith(expect.objectContaining({
+          globalAdmin: true,
+          administrationProof: {
+            environmentKey: 'synthetic-environment', sqlTargetKey: 'synthetic-sql',
+            authorityVersion: 3, authorizationVersion: 7, mode: 'group', source: 'system_group', validUntil,
+          },
+        }), ...vi.mocked(server.repo[method]).mock.calls[0].slice(1))
+      }
+    } finally { vi.unstubAllEnvs() }
+  })
   it('maps list, detail, patch, desired organization access, and targeted revoke', async () => {
     const server = await createServer()
     const json = { 'Content-Type': 'application/json' }

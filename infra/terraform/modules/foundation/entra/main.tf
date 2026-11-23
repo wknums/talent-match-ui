@@ -1,5 +1,27 @@
 data "azuread_client_config" "current" {}
 
+data "azuread_service_principal" "runtime_graph" {
+  count     = var.enabled ? 1 : 0
+  client_id = "00000003-0000-0000-c000-000000000000"
+}
+
+locals {
+  # Application reads for product verification, not delegated Microsoft 365 consent.
+  runtime_read_permissions = toset(["GroupMember.Read.All", "User.Read.All", "Application.Read.All"])
+  runtime_reader_grants = var.enabled && var.grant_runtime_reader_consent ? {
+    for pair in setproduct(keys(var.runtime_verification_principal_ids), local.runtime_read_permissions) :
+    "${pair[0]}:${pair[1]}" => { reader = pair[0], permission = pair[1] }
+  } : {}
+}
+
+resource "azuread_app_role_assignment" "runtime_reader" {
+  for_each = local.runtime_reader_grants
+
+  app_role_id         = data.azuread_service_principal.runtime_graph[0].app_role_ids[each.value.permission]
+  principal_object_id = var.runtime_verification_principal_ids[each.value.reader]
+  resource_object_id  = data.azuread_service_principal.runtime_graph[0].object_id
+}
+
 locals {
   api_app_client_id               = var.enabled ? (var.reuse ? var.existing_api_app_client_id : azuread_application.api[0].client_id) : ""
   api_service_principal_object_id = var.enabled ? (var.reuse ? var.existing_api_service_principal_object_id : azuread_service_principal.api[0].object_id) : ""
@@ -82,6 +104,14 @@ resource "terraform_data" "reuse_contract" {
 
   lifecycle {
     precondition {
+      condition     = var.enabled || var.system_admin_group_object_id == ""
+      error_message = "A selected administration group requires Entra authentication; simple mode is not recovery."
+    }
+    precondition {
+      condition     = !var.enabled || var.system_admin_group_object_id == "" || var.group_assignment_licensed
+      error_message = "Group-based app assignment licensing must be verified before preparation."
+    }
+    precondition {
       condition     = !var.enabled || trimspace(var.api_identifier_uri) != ""
       error_message = "api_identifier_uri is required when product Entra authentication is enabled."
     }
@@ -112,6 +142,8 @@ resource "azuread_application" "api" {
   identifier_uris  = [var.api_identifier_uri]
   owners           = [data.azuread_client_config.current.object_id]
   sign_in_audience = "AzureADMyOrg"
+  # Object IDs by default; no emit_as_roles/display-name optional claim.
+  group_membership_claims = ["ApplicationGroup"]
 
   api {
     requested_access_token_version = 2
@@ -217,13 +249,15 @@ resource "azuread_application" "stack_b" {
 resource "azuread_service_principal" "stack_a" {
   count = var.enabled && var.enable_stack_a && !var.reuse ? 1 : 0
 
-  client_id = azuread_application.stack_a[0].client_id
+  client_id                    = azuread_application.stack_a[0].client_id
+  app_role_assignment_required = false
 }
 
 resource "azuread_service_principal" "stack_b" {
   count = var.enabled && var.enable_stack_b && !var.reuse ? 1 : 0
 
-  client_id = azuread_application.stack_b[0].client_id
+  client_id                    = azuread_application.stack_b[0].client_id
+  app_role_assignment_required = false
 }
 
 resource "azuread_group" "role" {
@@ -242,9 +276,35 @@ resource "azuread_app_role_assignment" "role_group" {
 }
 
 resource "azuread_app_role_assignment" "bootstrap_admin" {
-  count = var.enabled && var.bootstrap_admin_object_id != "" ? 1 : 0
+  # Retain deployed legacy address during preparation; only verified retirement removes it.
+  count = var.enabled && var.bootstrap_admin_object_id != "" && (var.system_admin_group_object_id == "" || var.administration_stage != "retire") ? 1 : 0
 
   app_role_id         = var.app_role_ids["admin"]
   principal_object_id = var.bootstrap_admin_object_id
   resource_object_id  = local.api_service_principal_object_id
+}
+
+# Reused registrations/manifests/assignments are reconciled by the fenced operator
+# component, not adopted or replaced by Terraform.
+resource "azuread_app_role_assignment" "system_admin_group" {
+  # Preserve an existing legacy state address without replacing its principal
+  # during prepare. A replacement gets a distinct immutable-ID keyed resource.
+  count = var.enabled && !var.reuse && var.legacy_system_admin_group_object_id != "" && (var.legacy_system_admin_group_object_id == var.system_admin_group_object_id || var.administration_stage != "retire") ? 1 : 0
+
+  app_role_id         = var.app_role_ids["admin"]
+  principal_object_id = var.legacy_system_admin_group_object_id
+  resource_object_id  = local.api_service_principal_object_id
+  depends_on          = [terraform_data.reuse_contract]
+}
+
+resource "azuread_app_role_assignment" "selected_system_admin_group" {
+  for_each = var.enabled && !var.reuse ? toset([
+    for id in distinct([var.system_admin_group_object_id, var.administration_stage != "retire" ? var.prior_system_admin_group_object_id : ""]) :
+    id if id != "" && id != var.legacy_system_admin_group_object_id
+  ]) : toset([])
+
+  app_role_id         = var.app_role_ids["admin"]
+  principal_object_id = each.key
+  resource_object_id  = local.api_service_principal_object_id
+  depends_on          = [terraform_data.reuse_contract]
 }

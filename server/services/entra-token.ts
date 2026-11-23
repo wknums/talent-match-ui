@@ -39,6 +39,7 @@ export interface NormalizedEntraClaims {
   scopes: string[]
   roles: UserRole[]
   groups: string[]
+  groupsOverage?: boolean
   username: string
   fullName: string
   email?: string
@@ -67,9 +68,9 @@ function requireUuid(value: unknown, claim: string): string {
 
 function hasGroupOverage(payload: JWTPayload): boolean {
   const claimNames = payload._claim_names
-  return typeof claimNames === 'object'
+  return payload.hasgroups === true || (typeof claimNames === 'object'
     && claimNames !== null
-    && 'groups' in claimNames
+    && 'groups' in claimNames)
 }
 
 function normalizeStringArray(value: unknown, claim: string): string[] {
@@ -153,7 +154,7 @@ export function createEntraTokenValidator(
         throw new EntraTokenError('invalid_token', 'The access token is invalid or expired.')
       }
 
-      if (payload.ver !== '2.0' || payload.iss !== issuer) {
+      if (payload.ver !== '2.0' || payload.iss !== issuer || payload.idtyp === 'app') {
         throw new EntraTokenError('invalid_token', 'The access token issuer is invalid.')
       }
 
@@ -182,7 +183,10 @@ export function createEntraTokenValidator(
         throw new EntraTokenError('invalid_token', 'The access token lifetime claims are missing.')
       }
       const tokenAgeSeconds = Math.floor(now().getTime() / 1000) - payload.iat
-      if (tokenAgeSeconds > maxTokenAgeSeconds + clockToleranceSeconds) {
+      if (tokenAgeSeconds < -clockToleranceSeconds) {
+        throw new EntraTokenError('invalid_token', 'The access token issue time is invalid.')
+      }
+      if (tokenAgeSeconds > maxTokenAgeSeconds) {
         throw new EntraTokenError('token_stale', 'Your sign-in must be refreshed before continuing.')
       }
 
@@ -191,9 +195,6 @@ export function createEntraTokenValidator(
         throw new EntraTokenError('role_conflict', 'The token contains an unsupported application role.', 403)
       }
 
-      if (hasGroupOverage(payload)) {
-        throw new EntraTokenError('scope_unmapped', 'Group scope could not be resolved from this token.', 403)
-      }
       const groups = normalizeStringArray(payload.groups, 'groups').map(group => requireUuid(group, 'groups'))
 
       const username = typeof payload.preferred_username === 'string'
@@ -209,6 +210,7 @@ export function createEntraTokenValidator(
         scopes,
         roles: roles as UserRole[],
         groups,
+        groupsOverage: hasGroupOverage(payload),
         username,
         fullName,
         email,

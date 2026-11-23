@@ -6,6 +6,48 @@ import { pathToFileURL } from 'node:url'
 
 const roleNames = new Set(['admin', 'organization_admin', 'recruiter', 'business_panel'])
 
+/** Only the already-promoted transition may retire an exact obsolete global
+ * binding. Scoped grants, identities and history are never deletion targets. */
+export async function retireAdministrationApplicationGrant({ pool, journal, grant }) {
+  await journal.assertLease()
+  const transition = journal.snapshot().transition
+  const candidate = typeof transition.candidateConfiguration === 'string'
+    ? JSON.parse(transition.candidateConfiguration) : transition.candidateConfiguration
+  const selected = candidate.mode === 'group' ? candidate.groupObjectId : candidate.legacyIndividualObjectId
+  if (grant.plane !== 'application' || !['admin', 'admin_mapping'].includes(grant.permission) || grant.principalObjectId === selected)
+    throw new Error('Only an exact obsolete global application grant may be retired.')
+  const request = pool.request()
+  for (const [key, value] of Object.entries({ id: grant.id, actor: grant.principalObjectId,
+    tenant: candidate.tenantId, transition: transition.id, version: candidate.authorityVersion,
+    fence: journal.fencingToken, owner: journal.snapshot().owner, audit: randomUUID(),
+    correlation: transition.correlationId ?? transition.id })) request.input(key, value)
+  await request.query(`
+SET XACT_ABORT ON;
+BEGIN TRANSACTION;
+BEGIN TRY
+IF NOT EXISTS (SELECT 1 FROM talentmatch.AdministrationTransitions WITH(UPDLOCK,HOLDLOCK)
+ WHERE Id=@transition AND FencingToken=@fence AND LeaseOwner=@owner AND LeaseExpiresAt>SYSUTCDATETIME()
+ AND Phase IN ('authority_committed','retiring'))
+ OR NOT EXISTS (SELECT 1 FROM talentmatch.SystemAdministrationConfigurations WITH(UPDLOCK,HOLDLOCK)
+ WHERE CommittedTransitionId=@transition AND AuthorityVersion=@version)
+ THROW 51010,'Retirement requires the committed transition and current fence.',1;
+${grant.permission === 'admin' ? `UPDATE talentmatch.RoleAssignments SET Status='revoked',RevokedAt=SYSUTCDATETIME(),UpdatedBy=@owner
+ WHERE Id=@id AND TenantId=@tenant AND UserObjectId=@actor AND Role='admin'
+ AND OrganizationId IS NULL AND DepartmentId IS NULL AND Status='active';` : `UPDATE talentmatch.RoleGroupMappings
+ SET Enabled=0,UpdatedAt=SYSUTCDATETIME(),UpdatedBy=@owner WHERE Id=@id AND TenantId=@tenant
+ AND GroupObjectId=@actor AND Role='admin' AND Purpose='system_admin'
+ AND OrganizationId IS NULL AND DepartmentId IS NULL AND Enabled=1;`}
+INSERT INTO talentmatch.ProcessingEvents(Id,Actor,Action,EntityType,EntityId,DetailsJson,Timestamp,CorrelationId)
+ VALUES(@audit,@owner,'auth.admin.grant.retired','Administration',@transition,
+ N'{"plane":"application","result":"succeeded"}',SYSUTCDATETIME(),@correlation);
+COMMIT;
+END TRY
+BEGIN CATCH
+ IF @@TRANCOUNT>0 ROLLBACK;
+ THROW;
+END CATCH;`)
+}
+
 const requiredFields = {
   'map-group': ['tenantId', 'groupObjectId', 'role', 'actorObjectId', 'newMappingId', 'newAuditEventId', 'correlationId'],
   'inspect-mapping': ['tenantId', 'mappingId', 'defaultDepartmentId'],
@@ -69,6 +111,8 @@ export function validateRoleManagementConfiguration(operation, configuration) {
 
   if (operation === 'map-group') {
     Object.assign(configuration, validateRoleScope(configuration))
+    if (configuration.groupObjectId && configuration.systemAdminGroupObjectId?.trim() && configuration.role === 'admin')
+      throw new Error('Group mode forbids a second global Admin mapping.')
   }
   return configuration
 }
@@ -131,6 +175,7 @@ WHERE targetUser.AuthenticationProvider = 'entra'
 
 const inspectMappingSql = `
 SELECT mapping.Id AS mappingId, mapping.TenantId AS tenantId,
+  (SELECT TOP (1) Mode FROM [talentmatch].[SystemAdministrationConfigurations] WHERE TenantId=@tenantId) AS committedMode,
   mapping.GroupObjectId AS groupObjectId, mapping.Role AS role,
   mapping.OrganizationId AS organizationId, mapping.DepartmentId AS departmentId,
   mapping.Enabled AS enabled,
@@ -232,6 +277,9 @@ BEGIN TRY
     @Resource = @lockResource, @LockMode = 'Exclusive',
     @LockOwner = 'Transaction', @LockTimeout = 60000;
   IF @lockResult < 0 THROW 51101, 'Could not acquire the role-group mapping lock.', 1;
+  IF @role='admin' AND EXISTS (SELECT 1 FROM [talentmatch].[SystemAdministrationConfigurations] WITH (HOLDLOCK)
+    WHERE TenantId=@tenantId AND Mode='group')
+    THROW 51105, 'Committed group mode forbids a second global Admin mapping.', 1;
 
   IF @organizationId IS NOT NULL AND NOT EXISTS (
     SELECT 1 FROM [talentmatch].[Organizations] WITH (UPDLOCK, HOLDLOCK)
@@ -326,6 +374,9 @@ BEGIN TRY
   FROM [talentmatch].[RoleGroupMappings] WITH (UPDLOCK, HOLDLOCK)
   WHERE Id = @mappingId AND TenantId = @tenantId AND Enabled = 1;
   IF @mappingRole IS NULL THROW 51202, 'The role-group mapping is missing or disabled.', 1;
+  IF @mappingRole='admin' AND EXISTS (SELECT 1 FROM [talentmatch].[SystemAdministrationConfigurations] WITH (HOLDLOCK)
+    WHERE TenantId=@tenantId AND Mode='group')
+    THROW 51206, 'Committed group mode forbids personal/global Admin assignment.', 1;
 
   SELECT @membershipOrganizationId = OrganizationId
   FROM [talentmatch].[Departments] WITH (UPDLOCK, HOLDLOCK)
@@ -338,6 +389,8 @@ BEGIN TRY
   FROM [talentmatch].[Users] WITH (UPDLOCK, HOLDLOCK)
   WHERE AuthenticationProvider = 'entra'
     AND EntraTenantId = @tenantId AND EntraObjectId = @userObjectId;
+  IF EXISTS (SELECT 1 FROM [talentmatch].[Users] WHERE Id=@userId AND IsActive=0)
+    THROW 51207, 'A disabled application identity cannot be reactivated by a role helper.', 1;
 
   IF @userId IS NULL
   BEGIN
@@ -588,6 +641,11 @@ BEGIN TRY
   COMMIT TRANSACTION;
   SELECT 'revoke' AS operation, @assignmentId AS assignmentId,
     @groupObjectId AS groupObjectId,
+    CAST(CASE WHEN EXISTS (SELECT 1 FROM [talentmatch].[SystemAdministrationConfigurations]
+      WHERE TenantId=@tenantId AND Mode='group' AND GroupObjectId=@groupObjectId)
+      OR EXISTS (SELECT 1 FROM [talentmatch].[RoleGroupMappings] WHERE TenantId=@tenantId
+        AND GroupObjectId=@groupObjectId AND Purpose='system_admin')
+      THEN 1 ELSE 0 END AS bit) AS isSystemAdministrationGroup,
     @activeGroupDependencyCount AS activeGroupDependencyCount,
     @changed AS changed, CAST(1 AS bit) AS sqlRevoked;
 END TRY
@@ -631,6 +689,7 @@ function configurationFor(operation, options) {
   const base = {
     tenantId: process.env.AZURE_TENANT_ID,
     actorObjectId: process.env.ENTRA_ROLE_OPERATOR_OBJECT_ID,
+    systemAdminGroupObjectId: process.env.ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID,
     ...options,
   }
 

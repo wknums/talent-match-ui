@@ -7,12 +7,23 @@ import type {
 } from '../../src/types/index.js'
 import type { EntraAccessManagementRepository } from '../storage/repos/access-management-repo.js'
 
+/** Internal server-established context proof. Never populated from a mutation body. */
+export interface AdministrationActorProof {
+  environmentKey: string
+  sqlTargetKey: string
+  authorityVersion: number
+  authorizationVersion: number
+  mode: 'group' | 'individual'
+  source: 'system_group' | 'legacy_individual'
+  validUntil: string
+}
 export interface AccessManagementActor {
   tenantId: string
   objectId: string
   globalAdmin: boolean
   organizationAdminIds: string[]
   correlationId: string
+  administrationProof?: AdministrationActorProof
 }
 
 export interface EntraAccessSearchOptions {
@@ -44,6 +55,9 @@ export class EntraAccessManagementService {
     }
     if (options.search && options.search.length > 200) {
       throw new EntraAccessError('invalid_scope', 'Search text is too long.', 400)
+    }
+    if (options.status !== undefined && !['pending', 'active', 'disabled'].includes(options.status)) {
+      throw new EntraAccessError('invalid_scope', 'The profile status is invalid.', 400)
     }
     if (options.organizationId) this.requireOrganizationAuthority(actor, options.organizationId)
     return await this.repository.list(actor, options)
@@ -84,29 +98,7 @@ export class EntraAccessManagementService {
     this.validateProfile(request.profile)
     this.validateMembership(request)
 
-    const duplicateRoles = new Set<string>()
-    for (const assignment of request.roleAssignments) {
-      if (assignment.role === 'organization_admin' && !actor.globalAdmin) {
-        throw new EntraAccessError('forbidden', 'Organization Admin access cannot be delegated by this actor.', 403)
-      }
-      const key = `${assignment.role}:${assignment.departmentId ?? ''}`
-      if (duplicateRoles.has(key)) {
-        throw new EntraAccessError('invalid_scope', 'Role assignments must be unique.', 400)
-      }
-      duplicateRoles.add(key)
-      if (assignment.role === 'recruiter' && !assignment.departmentId) {
-        throw new EntraAccessError('invalid_scope', 'Recruiter access requires a department.', 400)
-      }
-      if (assignment.role === 'organization_admin' && assignment.departmentId) {
-        throw new EntraAccessError('invalid_scope', 'Organization Admin access cannot have a department.', 400)
-      }
-      if (assignment.departmentId && !request.membership.departmentIds.includes(assignment.departmentId)) {
-        throw new EntraAccessError('invalid_scope', 'Role departments must be active memberships.', 400)
-      }
-    }
-    if (request.membership.status === 'revoked' && request.roleAssignments.length > 0) {
-      throw new EntraAccessError('invalid_scope', 'Revoked membership cannot retain delegated roles.', 400)
-    }
+    validateScopedRoleAssignments(actor, request)
     return await this.repository.putOrganizationAccess(actor, objectId, organizationId, request)
   }
 
@@ -160,6 +152,9 @@ export class EntraAccessManagementService {
 
   private validateMembership(request: PutOrganizationAccessRequest): void {
     const { membership } = request
+    if (!['active', 'revoked'].includes(membership.status)) {
+      throw new EntraAccessError('invalid_scope', 'Membership status must be active or revoked.', 400)
+    }
     if (new Set(membership.departmentIds).size !== membership.departmentIds.length) {
       throw new EntraAccessError('invalid_scope', 'Department memberships must be unique.', 400)
     }
@@ -174,5 +169,38 @@ export class EntraAccessManagementService {
     if (membership.departmentIds.length > 0 || membership.defaultDepartmentId !== null) {
       throw new EntraAccessError('invalid_scope', 'Revoked access cannot retain active departments or a default.', 400)
     }
+  }
+}
+
+/** Reused at the transaction boundary, against current rather than caller-asserted authority. */
+export function validateScopedRoleAssignments(
+  actor: Pick<AccessManagementActor, 'globalAdmin'>,
+  request: PutOrganizationAccessRequest,
+): void {
+  const duplicateRoles = new Set<string>()
+  for (const assignment of request.roleAssignments) {
+    if (!['organization_admin', 'recruiter', 'business_panel'].includes(assignment.role)) {
+      throw new EntraAccessError('invalid_scope', 'The delegated role is not supported.', 400)
+    }
+    if (assignment.role === 'organization_admin' && !actor.globalAdmin) {
+      throw new EntraAccessError('forbidden', 'Organization Admin access cannot be delegated by this actor.', 403)
+    }
+    const key = `${assignment.role}:${assignment.departmentId ?? ''}`
+    if (duplicateRoles.has(key)) {
+      throw new EntraAccessError('invalid_scope', 'Role assignments must be unique.', 400)
+    }
+    duplicateRoles.add(key)
+    if (assignment.role === 'recruiter' && !assignment.departmentId) {
+      throw new EntraAccessError('invalid_scope', 'Recruiter access requires a department.', 400)
+    }
+    if (assignment.role === 'organization_admin' && assignment.departmentId) {
+      throw new EntraAccessError('invalid_scope', 'Organization Admin access cannot have a department.', 400)
+    }
+    if (assignment.departmentId && !request.membership.departmentIds.includes(assignment.departmentId)) {
+      throw new EntraAccessError('invalid_scope', 'Role departments must be active memberships.', 400)
+    }
+  }
+  if (request.membership.status === 'revoked' && request.roleAssignments.length > 0) {
+    throw new EntraAccessError('invalid_scope', 'Revoked membership cannot retain delegated roles.', 400)
   }
 }

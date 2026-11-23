@@ -61,6 +61,11 @@ public static class TestFixtureLoader
     public static JsonElement LoadFeatureFixtureJson(string fileName)
         => JsonDocument.Parse(LoadFeatureFixtureText(fileName)).RootElement.Clone();
 
+    public static JsonElement LoadAuthorizationParityFixture()
+        => JsonDocument.Parse(File.ReadAllText(Path.Combine(
+            FindRepositoryRoot(), "tests", "fixtures", "authorization-parity-cases.json")))
+            .RootElement.Clone();
+
     public static T LoadFeatureFixture<T>(string fileName)
         => JsonSerializer.Deserialize<T>(LoadFeatureFixtureText(fileName), new JsonSerializerOptions
         {

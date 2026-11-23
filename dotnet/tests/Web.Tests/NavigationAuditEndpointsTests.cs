@@ -18,6 +18,8 @@ using TalentMatch.Domain.Entities;
 using TalentMatch.Domain.Interfaces;
 using TalentMatch.Infrastructure.Persistence;
 using TalentMatch.Infrastructure.Persistence.Repositories;
+using TalentMatch.Application.Common.Interfaces;
+using Moq;
 
 namespace TalentMatch.Web.Tests;
 
@@ -58,6 +60,9 @@ public sealed class NavigationAuditEndpointsTests :
         GetCorrelationId(response).Should().Be(correlationId.ToString());
         var payload = await response.Content.ReadFromJsonAsync<JsonElement>();
         payload.GetProperty("correlationId").GetString().Should().Be(correlationId.ToString());
+        payload.GetProperty("actorObjectId").GetString().Should().Be(RecruiterObjectId);
+        payload.GetProperty("action").GetString().Should().Be(action);
+        payload.GetProperty("recordedAt").GetDateTimeOffset().Should().BeBefore(DateTimeOffset.UtcNow.AddSeconds(1));
 
         await using var scope = _factory.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
@@ -133,6 +138,25 @@ public sealed class NavigationAuditEndpointsTests :
         stored.Id.Should().Be(original.Id);
         stored.PayloadJson.Should().Be(original.PayloadJson);
         stored.Timestamp.Should().Be(original.Timestamp);
+        var replayPayload = await replay.Content.ReadFromJsonAsync<JsonElement>();
+        replayPayload.GetProperty("action").GetString().Should().Be("collapse",
+            "an idempotent replay must return the immutable recorded action, not the new request");
+    }
+
+    [Fact]
+    public async Task RecordNavigation_CorrelationCannotExposeAnotherActorsOutcome()
+    {
+        await _factory.ResetAsync();
+        var correlationId = Guid.NewGuid();
+        var request = new { action = "collapse", correlationId, requestedAt = DateTimeOffset.UtcNow };
+        (await CreateClient("admin").PostAsJsonAsync("/api/navigation/audit", request))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+        var response = await CreateClient("recruiter").PostAsJsonAsync("/api/navigation/audit", request);
+        await AssertSafeErrorAsync(response, HttpStatusCode.ServiceUnavailable, "audit_unavailable");
+        (await response.Content.ReadAsStringAsync()).Should().NotContain(AdminObjectId);
+        await using var scope = _factory.Services.CreateAsyncScope();
+        (await NavigationAuditsAsync(scope.ServiceProvider.GetRequiredService<AppDbContext>()))
+            .Should().ContainSingle().Which.Actor.Should().Be(AdminObjectId);
     }
 
     [Theory]
@@ -299,9 +323,21 @@ public sealed class NavigationAuditEndpointsTests :
                     ["ENTRA_STACK_A_CLIENT_ID"] = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
                     ["ENTRA_STACK_B_CLIENT_ID"] = "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
                     ["ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID"] = AdminObjectId,
+                    ["ENTRA_ADMIN_ENVIRONMENT_KEY"] = "synthetic-navigation",
+                    ["ENTRA_ADMIN_SQL_TARGET_KEY"] = "synthetic-sql",
                 }));
             builder.ConfigureServices(services =>
             {
+                var directory = new Mock<IDirectoryAdministrationEvidenceProvider>(MockBehavior.Strict);
+                directory.Setup(x => x.GetIndividualEvidenceAsync(It.IsAny<IndividualDirectoryAdministrationEvidenceRequest>(), It.IsAny<CancellationToken>()))
+                    .ReturnsAsync((IndividualDirectoryAdministrationEvidenceRequest request, CancellationToken _) =>
+                        new IndividualDirectoryAdministrationEvidence(request.TenantId, request.ObjectId, request.AuthorityVersion,
+                            DateTime.UtcNow.AddSeconds(-1), DateTime.UtcNow, DateTime.UtcNow.AddMinutes(3), true, "Member", request.ObjectId == AdminObjectId));
+                directory.Setup(x => x.GetUserEvidenceAsync(It.IsAny<IndividualDirectoryAdministrationEvidenceRequest>(), It.IsAny<CancellationToken>()))
+                    .ReturnsAsync((IndividualDirectoryAdministrationEvidenceRequest request, CancellationToken _) =>
+                        new DirectoryUserEligibilityEvidence(request.TenantId, request.ObjectId, request.AuthorityVersion,
+                            DateTime.UtcNow.AddSeconds(-1), DateTime.UtcNow, DateTime.UtcNow.AddMinutes(3), true, "Member"));
+                services.AddSingleton(directory.Object);
                 services.RemoveAll<DbContextOptions<AppDbContext>>();
                 _connection = new SqliteConnection("Data Source=:memory:");
                 _connection.Open();
@@ -380,6 +416,13 @@ public sealed class NavigationAuditEndpointsTests :
                     Source = "delegated",
                     UpdatedBy = "test",
                 });
+            db.SystemAdministrationConfigurations.Add(new SystemAdministrationConfiguration
+            {
+                EnvironmentKey = "synthetic-navigation", TenantId = TenantId, SqlTargetKey = "synthetic-sql",
+                Mode = "individual", LegacyIndividualObjectId = AdminObjectId, AuthorityVersion = 1,
+                InitialOrganizationId = OrganizationId, InitialDepartmentId = DepartmentId,
+                CommittedAt = DateTime.UtcNow, CommittedBy = "synthetic-test",
+            });
             await db.SaveChangesAsync();
         }
 
@@ -426,7 +469,7 @@ public sealed class NavigationAuditEndpointsTests :
         INavigationAuditRepository inner,
         Func<bool> shouldFail) : INavigationAuditRepository
     {
-        public Task RecordAsync(
+        public Task<NavigationAuditOutcome> RecordAsync(
             NavigationAuditEntry entry,
             CancellationToken cancellationToken = default)
         {

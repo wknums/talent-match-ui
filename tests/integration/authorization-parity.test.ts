@@ -44,6 +44,8 @@ interface AuthorizationParityFixture {
 }
 
 interface AuthorizationParityRunnerModule {
+  executeAdministrationParityCases(): Promise<Array<Record<string, any>>>
+  executePersistedLegacyParityCases(): Promise<Array<Record<string, any>>>
   executeStackAParityCase(
     fixture: AuthorizationParityFixture,
     testCase: AuthorizationParityCase,
@@ -112,6 +114,49 @@ describe('Stack A authorization parity', () => {
   beforeAll(() => {
     fixture = loadFixture()
   })
+
+  it('executes all retained cases through actual isolated SQLite repositories and HTTP routes', async () => {
+    const runner = await loadRunner()
+    const results = await runner.executePersistedLegacyParityCases()
+    expect(results.map(item => item.id).sort()).toEqual(fixture.cases.map(item => item.id).sort())
+    for (const result of results) {
+      const expected = fixture.cases.find(item => item.id === result.id)!.expectedByMode.entra
+      expect(result.status, result.id).toBe(expected.status)
+      if (expected.error) expect(result.error, result.id).toBe(expected.error)
+      if (expected.authorizationVersion !== undefined)
+        expect(result.authorizationVersion, result.id).toBe(expected.authorizationVersion)
+      if (expected.defaultDepartmentId !== undefined)
+        expect(result.defaultDepartmentId, result.id).toBe(expected.defaultDepartmentId)
+      if (expected.stateChanged !== undefined) expect(result.stateChanged, result.id).toBe(expected.stateChanged)
+      expect(result.correlation, result.id).toBe(true)
+    }
+  }, 60_000)
+
+  it('executes every amendment state with computed authority, candidate isolation and real persistence', async () => {
+    const runner = await loadRunner()
+    const results = await runner.executeAdministrationParityCases()
+    const amendment = fixture.administrationAmendment as { cases: Array<{ id: string; expected: string }> }
+    expect(results.map(item => item.id).sort()).toEqual(amendment.cases.map(item => item.id).sort())
+    for (const result of results) {
+      const expected = amendment.cases.find(item => item.id === result.id)!.expected
+      expect(result.sqlProof, result.id).toBe(false)
+      expect(result.correlation, result.id).toBe(true)
+      if (expected === 'receiptOnlyNoProductionAuthority') {
+        expect(result.status, result.id).toBe(201)
+        expect(result.productionAuthorityGranted, result.id).toBe(false)
+        expect(result.productionGlobalRole, result.id).toBeNull()
+      } else if (['automaticContextAndGlobalAdmin', 'preserveDefaultsAndScopedGrants', 'legacyIndividualAdmin'].includes(expected)) {
+        expect(result.status, result.id).toBe(200)
+        expect(result.globalRole, result.id).toBe('admin')
+      } else if (expected === 'independentScopedOnly') {
+        expect(result.status, result.id).toBe(200)
+        expect(result.globalRole, result.id).toBeNull()
+      } else {
+        expect(result.status, result.id).toBeGreaterThanOrEqual(400)
+        expect(result.receiptCount, result.id).toBe(0)
+      }
+    }
+  }, 60_000)
 
   it('covers every required Stack A authorization surface', () => {
     for (const area of Object.keys(requiredAreas) as ParityArea[]) {

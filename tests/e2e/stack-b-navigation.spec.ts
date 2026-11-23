@@ -10,6 +10,7 @@ import {
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { sessionStatePathFor } from './auth-state-path'
+import { fixtureId, fixtureOrigin, installNavigationFixture } from './stack-b-navigation-fixture'
 
 const QUICKSTART_VIEWPORTS = [
   { name: 'wide desktop', width: 1440, height: 900, compact: false },
@@ -67,6 +68,11 @@ const staticShellRoutes: ShellRoute[] = [
   { name: 'user administration', path: '/users' },
   { name: 'organization administration', path: '/organizations' },
   { name: 'failure queue', path: '/failure-queue' },
+  { name: 'settings', path: '/settings' },
+  { name: 'extraction instructions', path: '/extraction-instructions' },
+  { name: 'scoring prompt generation', path: '/scoring-prompt-generation' },
+  { name: 'login', path: '/login' },
+  { name: 'authentication', path: '/authentication/login' },
   { name: 'not found', path: '/not-found' },
 ]
 
@@ -88,6 +94,22 @@ function navigationBackdrop(page: Page) {
 }
 
 async function gotoAuthenticatedShell(page: Page, path: string): Promise<void> {
+  if (process.env.E2E_STACK_B_ISOLATED === '1' && page.url().startsWith(fixtureOrigin)) {
+    // Let Blazor's existing anchor interceptor and router handle in-session
+    // navigation; initial loads and explicit reload tests still boot WASM.
+    const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === '/api/auth/me')
+    await page.evaluate(href => {
+      const link = document.createElement('a')
+      link.href = href
+      document.body.append(link)
+      link.click()
+      link.remove()
+    }, path)
+    await refreshed
+    await expect(page.locator('.page')).toBeVisible()
+    await expect(navigationToggle(page)).toBeVisible()
+    return
+  }
   const response = await page.goto(path, { waitUntil: 'domcontentloaded' })
   expect(response, `Expected Stack B to respond for ${path}`).not.toBeNull()
   expect(response?.status(), `Expected Stack B not to fail for ${path}`).toBeLessThan(500)
@@ -118,10 +140,13 @@ async function assertNoPageLevelHorizontalOverflow(page: Page): Promise<void> {
   const overflow = await page.evaluate(() => ({
     clientWidth: document.documentElement.clientWidth,
     scrollWidth: document.documentElement.scrollWidth,
+    offenders: [...document.querySelectorAll('body *')].filter(el =>
+      el.getBoundingClientRect().right > document.documentElement.clientWidth + 1)
+      .slice(0, 10).map(el => `${el.tagName}.${el.className} ${el.getBoundingClientRect().width}`),
   }))
   expect(
     overflow.scrollWidth,
-    `Page-level horizontal overflow: ${overflow.scrollWidth}px content in ${overflow.clientWidth}px viewport`,
+    `Page-level horizontal overflow: ${overflow.scrollWidth}px content in ${overflow.clientWidth}px viewport: ${overflow.offenders.join(', ')}`,
   ).toBeLessThanOrEqual(overflow.clientWidth + 1)
 }
 
@@ -130,13 +155,31 @@ async function assertAxeAndContrastFloor(page: Page): Promise<void> {
   const seriousOrCritical = accessibility.violations.filter(
     ({ impact }) => impact === 'serious' || impact === 'critical',
   )
-  expect(seriousOrCritical, 'Expected no serious or critical axe violations').toEqual([])
+  expect(seriousOrCritical.map(v => ({ id: v.id, nodes: v.nodes.map(n => ({ html: n.html, summary: n.failureSummary })) })),
+    'Expected no serious or critical axe violations').toEqual([])
 
   const contrast = await new AxeBuilder({ page }).withRules(['color-contrast']).analyze()
   expect(
     contrast.violations,
     'Expected visible text to satisfy the constitution 4.5:1 colour-contrast floor',
   ).toEqual([])
+
+  // Assert a numeric floor on the always-visible shell controls as well as
+  // axe's normal-text/nav checks (not merely the presence of a contrast class).
+  const ratio = await page.getByRole('button', { name: 'About', exact: true }).evaluate(el => {
+    const style = getComputedStyle(el)
+    const luminance = (color: string) => {
+      const channels = color.match(/[\d.]+/g)!.slice(0, 3).map(Number).map(value => {
+        const c = value / 255
+        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+      })
+      return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722
+    }
+    const foreground = luminance(style.color)
+    const background = luminance(style.backgroundColor)
+    return (Math.max(foreground, background) + 0.05) / (Math.min(foreground, background) + 0.05)
+  })
+  expect(ratio, 'Actual computed shell text/background contrast').toBeGreaterThanOrEqual(4.5)
 }
 
 async function loadActor(request: APIRequestContext): Promise<Actor | undefined> {
@@ -146,7 +189,7 @@ async function loadActor(request: APIRequestContext): Promise<Actor | undefined>
 
   const body = await response.json()
   if (!body) return undefined
-  return { role: String(body.role ?? body.globalRole ?? '').toLowerCase() }
+  return { role: String(body.globalRole ?? body.role ?? body.authorizations?.[0]?.role ?? '').toLowerCase() }
 }
 
 async function loadRouteFixture(request: APIRequestContext): Promise<RouteFixture> {
@@ -427,7 +470,7 @@ test.describe('Stack B authenticated navigation shell', () => {
       expectedPaths.push('/organizations')
     }
     if (actor.role === 'admin') {
-      expectedPaths.push('/failure-queue')
+      expectedPaths.push('/failure-queue', '/extraction-instructions', '/scoring-prompt-generation', '/settings')
     }
 
     const actualPaths = await page
@@ -436,4 +479,201 @@ test.describe('Stack B authenticated navigation shell', () => {
       .evaluateAll((links) => links.map((link) => new URL((link as HTMLAnchorElement).href).pathname))
     expect([...new Set(actualPaths)].sort()).toEqual(expectedPaths.sort())
   })
+
+})
+
+test.describe('isolated rendered Stack B navigation (not live acceptance)', () => {
+    test.skip(process.env.E2E_STACK_B_ISOLATED !== '1', 'Opt in to the sealed synthetic fixture')
+    test.use({ baseURL: fixtureOrigin, storageState: { cookies: [], origins: [] }, serviceWorkers: 'block' })
+    let fixture: Awaited<ReturnType<typeof installNavigationFixture>>
+    test.beforeEach(async ({ page }) => { fixture = await installNavigationFixture(page) })
+    test.afterEach(() => { expect(fixture.unexpected, 'All network calls must be explicitly isolated').toEqual([]) })
+
+    for (const viewport of [...QUICKSTART_VIEWPORTS, { name: '200% zoom equivalent', width: 720, height: 450, compact: true }]) {
+      test(`${viewport.name}: full route inventory, keyboard, axe and contrast`, async ({ page }) => {
+        test.setTimeout(300_000) // Entire route inventory; the width-release bound remains 1000ms.
+        await page.setViewportSize(viewport)
+        await page.emulateMedia({ reducedMotion: 'reduce' })
+        for (const route of shellRoutes({ jobId: fixtureId, applicationId: fixtureId, hasManualReviewData: true })
+          .filter(route => route.name !== 'authentication')) {
+          await test.step(route.path, async () => {
+            await gotoAuthenticatedShell(page, route.path)
+            await assertToggleContract(page)
+            const toggle = navigationToggle(page)
+            await toggle.focus()
+            await expect(toggle).toBeFocused()
+            expect(await toggle.evaluate(el => getComputedStyle(el).outlineStyle)).not.toBe('none')
+            const expanded = (await toggle.getAttribute('aria-expanded')) === 'true'
+            await page.keyboard.press('Enter')
+            await expect(toggle).toHaveAttribute('aria-expanded', String(!expanded))
+            // Both collapse AND restore must be operable while overlay is open.
+            await toggle.press('Space')
+            await expect(toggle).toHaveAttribute('aria-expanded', String(expanded))
+            await assertNoPageLevelHorizontalOverflow(page)
+            await assertAxeAndContrastFloor(page)
+            console.log(`${viewport.width}x${viewport.height} ${route.path}: keyboard/overflow/axe/contrast pass`)
+          })
+        }
+      })
+    }
+
+    test('actual released width and all three dense panels reflow within one second; form and route survive', async ({ page }) => {
+      await page.setViewportSize({ width: 1600, height: 1000 })
+      for (const [path, panelSelector] of [
+        [`/applications/${fixtureId}`, '.detail-panel'],
+        [`/manual-review/${fixtureId}`, '.review-panel'],
+      ]) {
+        await gotoAuthenticatedShell(page, path)
+        await setNavigationExpanded(page, true)
+        const panels = page.locator(panelSelector)
+        await expect(panels).toHaveCount(3)
+        const before = await panels.evaluateAll(els => els.map(el => el.getBoundingClientRect().width))
+        const sidebarWidth = (await page.locator('.sidebar').boundingBox())!.width
+        const content = page.locator('main > article')
+        const contentWidth = (await content.boundingBox())!.width
+        const draft = page.locator('textarea').last()
+        if (path.startsWith('/manual-review')) await draft.fill('Unsaved browser draft')
+        // Timestamp the actual DOM activation, not Playwright's pre-click
+        // actionability wait. Observe actual geometry on animation frames.
+        await content.evaluate((el, measurement) => {
+          const toggle = document.querySelector('[data-testid="navigation-toggle"]')!
+          toggle.addEventListener('click', () => {
+            const started = performance.now()
+            const sample = () => {
+              const released = el.getBoundingClientRect().width - measurement.width
+              if (released >= measurement.expected || performance.now() - started > 1000) {
+                el.setAttribute('data-release-ms', String(performance.now() - started))
+                el.setAttribute('data-released-width', String(released))
+              } else requestAnimationFrame(sample)
+            }
+            requestAnimationFrame(sample)
+          }, { once: true })
+        }, { width: contentWidth, expected: sidebarWidth - 1 })
+        await navigationToggle(page).click()
+        await expect(content).toHaveAttribute('data-release-ms', /\d/)
+        expect(Number(await content.getAttribute('data-release-ms'))).toBeLessThanOrEqual(1000)
+        expect(Number(await content.getAttribute('data-released-width'))).toBeGreaterThanOrEqual(sidebarWidth - 1)
+        console.log(`${path}: released ${await content.getAttribute('data-released-width')}px in ${await content.getAttribute('data-release-ms')}ms`)
+        expect((await page.locator('.sidebar').boundingBox())!.width).toBeLessThanOrEqual(1)
+        const after = await panels.evaluateAll(els => els.map(el => {
+          const r = el.getBoundingClientRect()
+          return { width: r.width, x: r.x, y: r.y, right: r.right }
+        }))
+        after.forEach((rect, index) => {
+          expect(rect.width).toBeGreaterThan(before[index])
+          if (index) {
+            expect(rect.y).toBe(after[0].y)
+            expect(rect.x).toBeGreaterThanOrEqual(after[index - 1].right)
+          }
+        })
+        await setNavigationExpanded(page, true)
+        expect(new URL(page.url()).pathname).toBe(path)
+        if (path.startsWith('/manual-review')) await expect(draft).toHaveValue('Unsaved browser draft')
+        await assertNoPageLevelHorizontalOverflow(page)
+      }
+    })
+
+    test('audit precedes state/storage; failed audit leaves both unchanged with visible retry', async ({ page }) => {
+      await page.setViewportSize({ width: 1440, height: 900 })
+      await gotoAuthenticatedShell(page, '/')
+      fixture.holdAudit = true
+      await navigationToggle(page).click()
+      await expect.poll(() => fixture.pendingAudit).toBe(true)
+      await expect(navigationToggle(page)).toHaveAttribute('aria-expanded', 'true')
+      expect(await page.evaluate(() => sessionStorage.getItem('talentmatch.navigation.desktopCollapsed'))).toBeNull()
+      fixture.releaseAudit()
+      await expect(navigationToggle(page)).toHaveAttribute('aria-expanded', 'false')
+      expect(fixture.audits).toHaveLength(1)
+      expect(await page.evaluate(() => sessionStorage.getItem('talentmatch.navigation.desktopCollapsed'))).toBe('true')
+      fixture.holdAudit = false
+      fixture.failAudit = true
+      await navigationToggle(page).click()
+      await expect(page.getByRole('alert')).toContainText('Try again')
+      await expect(navigationToggle(page)).toHaveAttribute('aria-expanded', 'false')
+      expect(await page.evaluate(() => sessionStorage.getItem('talentmatch.navigation.desktopCollapsed'))).toBe('true')
+      fixture.failAudit = false
+      await page.getByRole('button', { name: 'Retry', exact: true }).click()
+      await expect(navigationToggle(page)).toHaveAttribute('aria-expanded', 'true')
+      expect(fixture.audits).toHaveLength(2)
+      expect(new Set(fixture.audits.map(a => a.correlationId)).size).toBe(2)
+    })
+
+    test('dense surfaces cross the real one/two/three-column thresholds without overlap or hidden form controls', async ({ page }) => {
+      for (const [path, selector] of [
+        [`/applications/${fixtureId}`, '.detail-panel'],
+        [`/manual-review/${fixtureId}`, '.review-panel'],
+      ]) {
+        await page.setViewportSize({ width: 1440, height: 900 })
+        await gotoAuthenticatedShell(page, path)
+        await setNavigationExpanded(page, true)
+        const panels = page.locator(selector)
+        const gridColumns = () => panels.first().evaluate(el => getComputedStyle(el.parentElement!).gridTemplateColumns.split(' ').length)
+        expect(await gridColumns()).toBe(2)
+        await setNavigationExpanded(page, false)
+        expect(await gridColumns()).toBe(3)
+        for (const viewport of QUICKSTART_VIEWPORTS.filter(v => v.compact)) {
+          await page.setViewportSize(viewport)
+          const rectangles = await panels.evaluateAll(els => els.map(el => {
+            const r = el.getBoundingClientRect()
+            return { x: r.x, y: r.y, bottom: r.bottom, right: r.right, width: r.width }
+          }))
+          for (const [index, rectangle] of rectangles.entries()) {
+            expect(rectangle.width).toBeGreaterThan(0)
+            expect(rectangle.right).toBeLessThanOrEqual(viewport.width)
+            for (const previous of rectangles.slice(0, index)) {
+              const overlapX = Math.min(rectangle.right, previous.right) - Math.max(rectangle.x, previous.x)
+              const overlapY = Math.min(rectangle.bottom, previous.bottom) - Math.max(rectangle.y, previous.y)
+              expect(overlapX <= 1 || overlapY <= 1, 'No two dense panels may overlap').toBe(true)
+            }
+          }
+          if (path.startsWith('/manual-review')) {
+            await page.getByLabel('Overall Comment', { exact: true }).fill(`Retained at ${viewport.width}`)
+            await page.getByRole('button', { name: 'Save Review', exact: true }).scrollIntoViewIfNeeded()
+            await expect(page.getByRole('button', { name: 'Save Review', exact: true })).toBeInViewport()
+          }
+          await assertNoPageLevelHorizontalOverflow(page)
+        }
+      }
+    })
+
+    test('session restoration, compact dismissal/focus, breakpoints, long labels and changed roles', async ({ page }) => {
+      await page.setViewportSize({ width: 1440, height: 900 })
+      await gotoAuthenticatedShell(page, '/')
+      await setNavigationExpanded(page, false)
+      await page.reload()
+      await expect(navigationToggle(page)).toHaveAttribute('aria-expanded', 'false')
+      fixture.role = 'recruiter'
+      await gotoAuthenticatedShell(page, `/jobs/${fixtureId}`)
+      await setNavigationExpanded(page, true)
+      await expect(page.getByRole('navigation').getByRole('link', { name: 'Failure Queue' })).toHaveCount(0)
+      fixture.role = 'admin'
+      await gotoAuthenticatedShell(page, '/')
+      await expect(page.getByRole('navigation').getByRole('link', { name: 'Failure Queue' })).toHaveCount(1)
+      await setNavigationExpanded(page, false)
+      await page.setViewportSize({ width: 390, height: 844 })
+      await setNavigationExpanded(page, true)
+      const mainWidth = (await page.locator('.page > main').boundingBox())!.width
+      const longLabel = page.getByRole('navigation').locator('a[href="failure-queue"]')
+      await longLabel.evaluate(el => {
+        el.textContent = 'ExtremelyLongTranslatedNavigationLabelWithoutAnyBreaks'.repeat(3)
+      })
+      expect(await longLabel.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+      await assertNoPageLevelHorizontalOverflow(page)
+      const link = page.getByRole('navigation').getByRole('link').first()
+      await link.focus()
+      await page.keyboard.press('Escape')
+      await expect(navigationToggle(page)).toBeFocused()
+      await expect(navigationToggle(page)).toHaveAttribute('aria-expanded', 'false')
+      await setNavigationExpanded(page, true)
+      await navigationBackdrop(page).click({ position: { x: 388, y: 842 } })
+      await expect(navigationToggle(page)).toHaveAttribute('aria-expanded', 'false')
+      expect((await page.locator('.page > main').boundingBox())!.width).toBe(mainWidth)
+      await setNavigationExpanded(page, true)
+      await page.getByRole('navigation').getByRole('link').first().click()
+      await expect(navigationToggle(page)).toHaveAttribute('aria-expanded', 'false')
+      await setNavigationExpanded(page, true)
+      await page.setViewportSize({ width: 1440, height: 900 })
+      await expect(navigationToggle(page)).toHaveAttribute('aria-expanded', 'false')
+      expect(await page.evaluate(() => sessionStorage.getItem('talentmatch.navigation.desktopCollapsed'))).toBe('true')
+    })
 })

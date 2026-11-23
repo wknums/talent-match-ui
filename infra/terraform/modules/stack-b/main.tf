@@ -44,7 +44,15 @@ module "app_service" {
       "AWR_API_KEY"                   = var.use_key_vault_secret_refs ? "@Microsoft.KeyVault(SecretUri=${var.key_vault_uri}secrets/awr-api-key)" : var.awr_api_key
       "MICROSOFT365_SOURCE_CLIENT_ID" = var.microsoft365_source_client_id
     },
-    var.extra_app_settings
+    var.extra_app_settings,
+    {
+      "ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID" = var.entra_system_admin_group_object_id
+      "ENTRA_BOOTSTRAP_ORGANIZATION_NAME"  = var.entra_bootstrap_organization_name
+      "ENTRA_BOOTSTRAP_DEPARTMENT_NAME"    = var.entra_bootstrap_department_name
+      "ENTRA_ADMIN_ENVIRONMENT_KEY"        = var.entra_admin_environment_key
+      "ENTRA_ADMIN_SQL_TARGET_KEY"         = var.entra_admin_sql_target_key
+      "ENTRA_RUNTIME_READER_CLIENT_ID"     = var.identity_client_id
+    }
   )
 
   tags = var.tags

@@ -167,7 +167,12 @@ query_graph_tsv() {
 json_field() {
   node -e '
 const value = JSON.parse(process.argv[1]);
-const path = process.argv[2].split(".");
+const field = process.argv[2];
+if (Object.hasOwn(value, field)) {
+  if (value[field] !== undefined && value[field] !== null) process.stdout.write(String(value[field]));
+  process.exit(0);
+}
+const path = field.split(".");
 let current = value;
 for (const segment of path) current = current?.[segment];
 if (current !== undefined && current !== null) process.stdout.write(String(current));
@@ -203,16 +208,20 @@ validate_group() {
 
 validate_user() {
   local user_id="$1"
-  local user_json resolved_id account_enabled user_type username full_name email
-  user_json="$(query_json user-validation ad user show --id "$user_id")"
+  local user_json resolved_id account_enabled user_type username full_name email object_type
+  user_json="$(query_graph_json --method GET \
+    --url "https://graph.microsoft.com/v1.0/users/$user_id?\$select=id,accountEnabled,userType,userPrincipalName,displayName,mail")"
   resolved_id="$(json_field "$user_json" id)"
   account_enabled="$(json_field "$user_json" accountEnabled)"
   user_type="$(json_field "$user_json" userType)"
   username="$(json_field "$user_json" userPrincipalName)"
   full_name="$(json_field "$user_json" displayName)"
   email="$(json_field "$user_json" mail)"
+  object_type="$(json_field "$user_json" '@odata.type')"
+  [[ -z "$object_type" || "$object_type" == '#microsoft.graph.user' ]] \
+    || fail "$EXIT_VALIDATION" user-validation "The Graph result is not a user."
   [[ "$resolved_id" == "$user_id" && "${account_enabled,,}" == "true" && "$user_type" == "Member" ]] \
-    || fail "$EXIT_VALIDATION" user-validation "The target must be an enabled tenant member user."
+    || fail "$EXIT_VALIDATION" user-validation "The target must be an enabled workforce Member user; missing/null eligibility requires Graph read permission and explicit property selection."
   [[ -n "$username" && -n "$full_name" ]] \
     || fail "$EXIT_VALIDATION" user-validation "The target user is missing immutable presentation identity."
   ENTRA_TARGET_USERNAME="$username"
@@ -329,6 +338,10 @@ inspect_mapping() {
 
 case "$COMMAND" in
   map-group)
+    select_administration_principal
+    [[ "$ROLE" != admin || "$ENTRA_ADMIN_PRINCIPAL_MODE" != group ]] \
+      || fail "$EXIT_VALIDATION" authority-boundary "Group mode forbids a second personal/global Admin source."
+    # Persist/validate the mapping before any external binding mutation.
     validate_group "$GROUP_OBJECT_ID"
     ROLE_ID="$(role_id_for "$ROLE")"
     validate_app_role "$ROLE" "$ROLE_ID"
@@ -355,6 +368,10 @@ case "$COMMAND" in
     DEPARTMENT_ID="$(json_field "$MAPPING_SUMMARY" departmentId)"
     MAPPING_ENABLED="$(json_field "$MAPPING_SUMMARY" enabled)"
     DEFAULT_READY="$(json_field "$MAPPING_SUMMARY" defaultDepartmentReady)"
+    COMMITTED_MODE="$(json_field "$MAPPING_SUMMARY" committedMode)"
+    select_administration_principal
+    [[ "$ROLE" != admin || ( "$ENTRA_ADMIN_PRINCIPAL_MODE" != group && "$COMMITTED_MODE" != group ) ]] \
+      || fail "$EXIT_VALIDATION" authority-boundary "Committed/desired group mode forbids personal/global Admin assignment."
     [[ "$MAPPING_TENANT_ID" == "$AZURE_TENANT_ID" && "${MAPPING_ENABLED,,}" == "true" && "${DEFAULT_READY,,}" == "true" ]] \
       || fail "$EXIT_VALIDATION" mapping-validation "The mapping is disabled, belongs to another tenant, or rejects the explicit default."
     validate_group "$GROUP_OBJECT_ID"
@@ -400,11 +417,14 @@ case "$COMMAND" in
     GROUP_OBJECT_ID="$(json_field "$SQL_SUMMARY" groupObjectId)"
     ACTIVE_DEPENDENCIES="$(json_field "$SQL_SUMMARY" activeGroupDependencyCount)"
     SQL_REVOKED="$(json_field "$SQL_SUMMARY" sqlRevoked)"
+    SYSTEM_GROUP="$(json_field "$SQL_SUMMARY" isSystemAdministrationGroup)"
+    select_administration_principal
+    [[ -z "$GROUP_OBJECT_ID" || "$GROUP_OBJECT_ID" != "$ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID" ]] || SYSTEM_GROUP=true
     [[ "${SQL_REVOKED,,}" == "true" ]] \
       || fail "$EXIT_SQL" sql-revocation "The targeted SQL assignment did not converge to revoked."
 
     GROUP_MEMBERSHIP_REMOVED=false
-    if [[ "$ACTIVE_DEPENDENCIES" == "0" && -n "$GROUP_OBJECT_ID" ]]; then
+    if [[ "$SYSTEM_GROUP" != true && "$ACTIVE_DEPENDENCIES" == "0" && -n "$GROUP_OBJECT_ID" ]]; then
       MEMBERSHIP_COUNT="$(direct_membership_count "$GROUP_OBJECT_ID" "$USER_OBJECT_ID")"
       if [[ "$MEMBERSHIP_COUNT" == "1" ]]; then
         if ! az rest --method delete \
@@ -417,7 +437,7 @@ case "$COMMAND" in
     fi
 
     GRAPH_MEMBERSHIP_COUNT="$(direct_membership_count "$GROUP_OBJECT_ID" "$USER_OBJECT_ID")"
-    if [[ "$ACTIVE_DEPENDENCIES" == "0" && "$GRAPH_MEMBERSHIP_COUNT" != "0" ]]; then
+    if [[ "$SYSTEM_GROUP" != true && "$ACTIVE_DEPENDENCIES" == "0" && "$GRAPH_MEMBERSHIP_COUNT" != "0" ]]; then
       fail "$EXIT_PARTIAL" postcondition "SQL is revoked, but direct group membership remains. Rerun the same revoke command."
     fi
     if [[ "$ACTIVE_DEPENDENCIES" != "0" && "$GRAPH_MEMBERSHIP_COUNT" != "1" ]]; then

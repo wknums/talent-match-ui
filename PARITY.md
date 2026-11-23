@@ -1,7 +1,7 @@
 # Cross-Stack Parity Dashboard
 
 **Purpose**: Track implementation parity between Stack A (Node.js/Express + React/TypeScript) and Stack B (.NET Blazor WASM / Clean Architecture) across all features.  
-**Last Updated**: April 17, 2026  
+**Last Updated**: November 7, 2026 (Entra amendment; other snapshots retain their historical scope)
 **Constitution**: v1.1.1 — "New features SHOULD be planned for both Stack A and Stack B."
 
 ---
@@ -22,6 +22,7 @@ new metric; the visualization and time-window semantics are not yet at parity.
 
 | Feature | Stack B (.NET) | Stack A (React/Express) | Parity Status | Checklist |
 | ------- | ------------- | ---------------------- | ------------- | --------- |
+| 001 — Entra Login / Group Administration | Locally verified persisted-host authority/candidate/scoped flows | Same shared cases through actual Express host | 🔶 Local parity verified; full T128 validation and separately approved T129 live gates pending | [implementation-validation.md](specs/001-entra-login-authorization/checklists/implementation-validation.md) |
 | 001 — Dynamic Rubric Editor | ✅ Implemented + targeted tests | ✅ Implemented + targeted tests | 🔶 Feature parity verified; repo-wide Stack A full test suite still blocked by unrelated failures and env-backed E2E prerequisites | [parity.md](specs/001-dynamic-rubric-editor/checklists/parity.md) |
 | 001 — Talent Matching Platform | 🔶 Mostly complete | ✅ Complete | 🔶 Re-review required | [parity.md](specs/001-talent-matching-platform/checklists/parity.md) |
 | 002 — Edit User Departments | ✅ Implemented | ✅ Complete | 🔶 Re-review required | [parity.md](specs/002-edit-user-departments/checklists/parity.md) |
@@ -39,6 +40,37 @@ new metric; the visualization and time-window semantics are not yet at parity.
 ---
 
 ## Feature Details
+
+### 001 — Entra Login / Group Administration
+
+- **Current evidence**: `npm run test:auth-parity` passed three .NET comparison
+  assertions over **20 retained + 24 amendment cases in both real HTTP hosts over
+  isolated SQLite**, plus 40 retained mode observations. No missing/skipped case
+  or one-stack generation mismatch is accepted. See the checkpoint's exact
+  commands and full field/outcome matrix; these are not live SQL Server tests.
+- `/auth/me` agrees on identity, memberships/defaults, effective scoped/source
+  tuples, `globalRole`, `administrationMode`, `authorityVersion`,
+  `authorizationVersion`, `adminEntitlement` source/expiry and refresh bounds.
+  Computed `system_group` is not a personal SQL assignment; retained
+  `group`/`delegated`/`bootstrap` sources remain distinct.
+- Candidate verification agrees on **201 application-only receipt**,
+  `productionAuthorityGranted=false`, strict two-key request, selected
+  mode/principal/current evidence, expiry/runtime/inventory and immutable audit.
+  It does not prove SQL or authorize ordinary routes. Explicit individual
+  rollback may verify outside the previous group; no automatic fallback exists.
+- Full `admin-capabilities-v1` inventory covers 20 IDs, including global settings,
+  jobs, scopes, operational and UI gates. Stack-specific absent surfaces,
+  Entra password denial and independent M365 source consent are explicit
+  outcomes, not fabricated parity. Exact inventory is in the checkpoint and
+  [integration contract](INTEGRATION.md#current-authority-metadata-and-candidate-isolation).
+- Latest navigation batch: **42 .NET + 22 isolated Playwright tests**, 182
+  route/viewport observations, actual 250px release in **23.1–126.9ms**.
+  Browser fixtures do not sign in to Entra; actual zoom/assistive-technology and
+  32 operator-fixture browser checks remain incomplete.
+- **Not certified**: full post-change build/test gate T128, live consent/deployment,
+  interactive member acceptance, SQL Server engine and whole-client compilation.
+  T129 is approval/network/consent gated; T130–T131 cannot pass before it.
+  Historical batch totals overlap and must not be summed as unique coverage.
 
 ### 001 — Dynamic Rubric Editor
 

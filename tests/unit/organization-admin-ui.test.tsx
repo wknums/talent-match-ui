@@ -3,12 +3,23 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { OrganizationAdmin } from '@/components/OrganizationAdmin'
-import { organizationAdminApi, TalentMatchApiError } from '@/lib/api'
+import { CreateJobDialog } from '@/components/CreateJobDialog'
+import { api, organizationAdminApi, TalentMatchApiError } from '@/lib/api'
+import type { Job } from '@/types'
+
+// Icon glyphs are not part of this behavioral test; avoid transforming the entire icon catalog.
+vi.mock('@phosphor-icons/react', () => ({
+  Buildings: () => null, ShieldCheck: () => null, Warning: () => null,
+  ArrowsOutCardinal: () => null, X: () => null, Plus: () => null,
+  UploadSimple: () => null, File: () => null, Sparkle: () => null, WarningCircle: () => null,
+}))
+vi.mock('@/components/RubricEditor', () => ({ RubricEditor: () => null }))
 
 vi.mock('@/lib/api', async importOriginal => {
   const actual = await importOriginal<typeof import('@/lib/api')>()
   return {
     ...actual,
+    api: { ...actual.api, getJobScopeOrganizations: vi.fn(async () => [organization]), updateJob: vi.fn(async () => ({})) },
     organizationAdminApi: {
       listOrganizations: vi.fn(),
       createOrganization: vi.fn(),
@@ -56,6 +67,36 @@ describe('Organization Admin dialog', () => {
     expect(await screen.findByRole('option', { name: 'Contoso' })).toBeTruthy()
     expect((screen.getByLabelText(/^organization$/i) as HTMLSelectElement).value).toBe(organizationId)
     expect(organizationAdminApi.listOrganizations).toHaveBeenCalledOnce()
+  })
+
+  it('uses named authorized scopes in the Entra job dialog rather than free-text scope names', async () => {
+    render(<CreateJobDialog open onClose={vi.fn()} {...{ authMode: 'entra' as const }} />)
+    expect(await screen.findByRole('option', { name: 'Contoso' })).toBeTruthy()
+    expect(await screen.findByRole('option', { name: 'Engineering' })).toBeTruthy()
+  })
+
+  it('sends the selected normalized job pair through the existing typed update transport', async () => {
+    const editingJob = {
+      jobId: 'job', jobCode: 'CODE', title: 'Role', department: 'Engineering', organization: 'Contoso',
+      organizationId, departmentId, postingDate: '2026-11-01T00:00:00Z',
+      currentVersion: { versionId: 'version', rubric: [{ id: 'rubric', name: 'Experience', description: 'Experience', weight: 1 }],
+        mustHaves: [], runsPerApplication: 3, aggregationStrategy: 'median', longlistThreshold: 60, shortlistThreshold: 75 },
+    } as Job
+    render(<CreateJobDialog open authMode="entra" editingJob={editingJob} onClose={vi.fn()} />)
+    await screen.findByRole('option', { name: 'Contoso' })
+    fireEvent.click(screen.getByRole('button', { name: 'Update Job' }))
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalledWith('job', expect.objectContaining({
+      organizationId, departmentId, organization: 'Contoso', department: 'Engineering',
+    })))
+  })
+
+  it('keeps catalog failures visible rather than presenting an empty successful selection', async () => {
+    vi.mocked(organizationAdminApi.listOrganizations).mockRejectedValue(
+      new TalentMatchApiError('Scope catalog unavailable.', 503, 'directory_unavailable', 'catalog-correlation'),
+    )
+    render(<OrganizationAdmin open onClose={vi.fn()} globalAdmin={false} />)
+    expect((await screen.findByRole('alert')).textContent).toMatch(/catalog-correlation/)
+    expect(organizationAdminApi.registerMembership).not.toHaveBeenCalled()
   })
 
   it('creates an organization by name and selects it', async () => {

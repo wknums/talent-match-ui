@@ -106,6 +106,9 @@ mkdir -p "$ARTIFACT_DIR"
 
 # Copy server build output
 cp -r dist-server/* "$ARTIFACT_DIR/"
+for authority_file in server/services/directory-administration.js server/storage/repos/administration-repo.js; do
+	[[ -s "$ARTIFACT_DIR/$authority_file" ]] || log_fatal "Compiled shared authority component is missing: $authority_file"
+done
 
 # tsc emits only JS, but db.ts reads these at runtime from its own directory
 mkdir -p "$ARTIFACT_DIR/server/storage"
@@ -127,7 +130,10 @@ cat > "$ARTIFACT_DIR/dist/build-info.json" <<EOF
 	"version": "$BUILD_VERSION",
 	"createdAtUtc": "$BUILD_CREATED_AT_UTC",
 	"source": "package-stack-a.sh",
-	"authMode": "$VITE_APP_AUTH_MODE"
+	"authMode": "$VITE_APP_AUTH_MODE",
+	"administrationContract": "shared-authority-v1",
+	"candidateRuntimeVersion": "administration-candidate-v1",
+	"capabilityInventoryVersion": "admin-capabilities-v1"
 }
 EOF
 

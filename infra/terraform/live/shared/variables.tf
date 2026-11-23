@@ -424,3 +424,46 @@ variable "bulk_auth_key_name" {
   type        = string
   default     = "bulk-auth"
 }
+variable "entra_grant_runtime_reader_consent" {
+  description = "Separate live approval for read-only product runtime Graph grants; default never grants"
+  type        = bool
+  default     = false
+}
+variable "entra_system_admin_group_object_id" {
+  type    = string
+  default = ""
+}
+variable "entra_prior_system_admin_group_object_id" {
+  type    = string
+  default = ""
+}
+
+variable "entra_legacy_system_admin_group_object_id" {
+  type    = string
+  default = ""
+}
+
+variable "entra_administration_stage" {
+  type    = string
+  default = "prepare"
+}
+variable "entra_group_assignment_licensed" {
+  type    = bool
+  default = false
+}
+variable "entra_prior_sql_admin_object_id" {
+  type    = string
+  default = ""
+}
+variable "entra_prior_sql_admin_login" {
+  type    = string
+  default = ""
+}
+variable "entra_admin_environment_key" {
+  type    = string
+  default = ""
+}
+variable "entra_admin_sql_target_key" {
+  type    = string
+  default = ""
+}

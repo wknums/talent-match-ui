@@ -209,6 +209,12 @@ interface AuthenticatedTransportConfig {
 }
 
 let authenticatedTransport: AuthenticatedTransportConfig = { authMode: 'simple' }
+const authorizationInvalidationListeners = new Set<() => void>()
+
+export function subscribeAuthorizationInvalidation(listener: () => void): () => void {
+  authorizationInvalidationListeners.add(listener)
+  return () => { authorizationInvalidationListeners.delete(listener) }
+}
 
 export class TalentMatchApiError extends Error {
   constructor(
@@ -305,6 +311,12 @@ export async function fetchWithAuthentication(
     }
   }
 
+  if ((response.status === 401 || response.status === 403) && authenticatedTransport.authMode === 'entra'
+    && isTalentMatchApiUrl(url) && !new URL(url, 'https://product.invalid').pathname.startsWith('/api/auth/')) {
+    for (const listener of authorizationInvalidationListeners) {
+      try { listener() } catch { /* Never mask the failed operation or replay it. */ }
+    }
+  }
   return response
 }
 
@@ -362,6 +374,29 @@ export const realAPI = {
 
   async getAuthorizationContext(): Promise<AuthorizationContext> {
     return fetchJSON(`${API_BASE}/auth/me`)
+  },
+
+  async getJobScopeOrganizations(): Promise<OrganizationAdminOrganization[]> {
+    const context = await realAPI.getAuthorizationContext()
+    if (context.globalRole === 'admin') return realAPI.listOrganizations()
+    const administrativeIds = new Set(context.authorizations
+      .filter(item => item.role === 'organization_admin').map(item => item.organizationId))
+    const catalog = administrativeIds.size ? await realAPI.listOrganizations() : []
+    const organizations = new Map(catalog.map(item => [item.id, item]))
+    for (const membership of context.memberships) {
+      if (organizations.has(membership.organizationId)) continue
+      const departments = membership.departments.filter(department => context.authorizations.some(item =>
+        item.role === 'recruiter' && item.organizationId === membership.organizationId
+        && item.departmentId === department.departmentId))
+      if (departments.length) organizations.set(membership.organizationId, {
+        id: membership.organizationId, name: membership.organizationName, status: 'active',
+        departments: departments.map(department => ({
+          id: department.departmentId, name: department.departmentName,
+          organizationId: membership.organizationId, status: 'active',
+        })),
+      })
+    }
+    return [...organizations.values()]
   },
 
   async changePassword(currentPassword: string, newPassword: string): Promise<void> {
@@ -576,6 +611,8 @@ export const realAPI = {
     title: string
     department: string
     organization: string
+    organizationId?: string
+    departmentId?: string
     postingDate: string
     rubric: import('@/types').RubricCategory[] | RubricEnvelope
     mustHaves: import('@/types').MustHave[]
@@ -603,6 +640,8 @@ export const realAPI = {
     title: string
     department: string
     organization: string
+    organizationId?: string
+    departmentId?: string
     postingDate: string
     rubric: import('@/types').RubricCategory[] | RubricEnvelope
     mustHaves: import('@/types').MustHave[]

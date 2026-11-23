@@ -92,7 +92,7 @@ public static class JobsEndpoints
             }
         });
 
-        group.MapPost("/extract-spec", async (ExtractDocumentRequest request, ISender mediator, HttpContext httpContext) =>
+        group.MapPost("/extract-spec", async (ExtractDocumentRequest request, ISender mediator, HttpContext httpContext, ILoggerFactory loggerFactory) =>
         {
             try
             {
@@ -135,13 +135,19 @@ public static class JobsEndpoints
             {
                 return Results.Problem(ex.Message, statusCode: 400);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                return Results.Problem("AWReason extraction request failed.", statusCode: 502);
+                var correlationId = AuthorizationErrorResults.EnsureCorrelationId(httpContext);
+                loggerFactory.CreateLogger("JobExtraction").LogError(
+                    ex,
+                    "Job specification extraction failed. CorrelationId: {CorrelationId}",
+                    correlationId);
+                return Results.Problem("AWReason extraction request failed.", statusCode: 502,
+                    extensions: new Dictionary<string, object?> { ["correlationId"] = correlationId });
             }
         });
 
-        group.MapPost("/extract-rubric", async (ExtractDocumentRequest request, ISender mediator, HttpContext httpContext) =>
+        group.MapPost("/extract-rubric", async (ExtractDocumentRequest request, ISender mediator, HttpContext httpContext, ILoggerFactory loggerFactory) =>
         {
             try
             {
@@ -165,9 +171,15 @@ public static class JobsEndpoints
             {
                 return Results.Problem(ex.Message, statusCode: 503);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                return Results.Problem("AWReason rubric extraction request failed.", statusCode: 502);
+                var correlationId = AuthorizationErrorResults.EnsureCorrelationId(httpContext);
+                loggerFactory.CreateLogger("JobExtraction").LogError(
+                    ex,
+                    "Job rubric extraction failed. CorrelationId: {CorrelationId}",
+                    correlationId);
+                return Results.Problem("AWReason rubric extraction request failed.", statusCode: 502,
+                    extensions: new Dictionary<string, object?> { ["correlationId"] = correlationId });
             }
         });
 

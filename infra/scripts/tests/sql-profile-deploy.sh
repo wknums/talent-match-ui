@@ -110,6 +110,7 @@ deploy() {
   bash "$SCRIPT_DIR/../deploy.sh" "$profile" test "$1" "$2" > "$log" 2>&1
 }
 
+if [[ "${1:-}" != --administration-only ]]; then
 for reuse in FALSE TRUE; do
   for target in shared-only stack-a stack-b both; do
     write_profile "$reuse"
@@ -198,4 +199,66 @@ if deploy apply shared-only; then
 fi
 cmp -s "$profile" "$original"
 
-echo "PASS: shared apply persists SQL coordinates for bootstrap; plans, ownership flags, unrelated settings, and failed deployments are preserved."
+fi
+# No child can reach a real Azure/Graph/Terraform/SQL mutation in this wrapper check.
+node() {
+  if [[ "${1:-}" == *reconcile-entra-administration.mjs ]]; then
+    case "${2:-}" in
+      preflight)
+        printf 'administration|preflight\n' >> "$SQL_PROFILE_CAPTURE"
+        printf '{"productionReady":false,"sqlAdministratorMatches":false,"applicationIncomplete":["fixture_pending"]}\n'
+        ;;
+      apply)
+        printf 'administration|apply\n' >> "$SQL_PROFILE_CAPTURE"
+        printf '{"ready":false,"converged":false,"exitCode":7,"recoveryCode":"administration_transition_incomplete"}\n'
+        return 7
+        ;;
+      *) echo "Unexpected administration fixture command" >&2; return 99 ;;
+    esac
+  else
+    command node "$@"
+  fi
+}
+export -f node
+for reuse in FALSE TRUE; do
+  write_profile "$reuse"
+  printf '%s\n' \
+    'APP_AUTH_MODE=entra' \
+    'SQL_RG=fixture-rg' \
+    'SQL_SERVER_NAME=fixture-server' \
+    'SQL_DATABASE_NAME=fixture-db' \
+    'ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' \
+    'ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID=retained-legacy' \
+    'ENTRA_API_SERVICE_PRINCIPAL_OBJECT_ID=bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb' \
+    'ENTRA_ADMIN_APP_ROLE_ID=cccccccc-cccc-cccc-cccc-cccccccccccc' \
+    'ENTRA_BOOTSTRAP_ORGANIZATION_NAME=Fixture Organization' \
+    'ENTRA_BOOTSTRAP_DEPARTMENT_NAME=Fixture Department' >> "$profile"
+  cp "$profile" "$original"
+  deploy plan both
+  cmp -s "$profile" "$original"
+  grep -Fxq 'administration|preflight' "$SQL_PROFILE_CAPTURE"
+  ! grep -Eq '^(shared|stack-a|stack-b)\|' "$SQL_PROFILE_CAPTURE"
+  : > "$SQL_PROFILE_CAPTURE"
+  if deploy apply both; then
+    echo "FAIL: group apply must propagate the coordinator's incomplete result." >&2
+    exit 1
+  else
+    [[ "$?" == 7 ]] || { echo "FAIL: an incomplete transition must use exit code 7." >&2; exit 1; }
+  fi
+  grep -Fq administration_transition_incomplete "$log"
+  grep -Fxq 'administration|apply' "$SQL_PROFILE_CAPTURE"
+  [[ "$(wc -l < "$SQL_PROFILE_CAPTURE" | tr -d '[:space:]')" == 1 ]]
+  ! grep -Eq '^(shared|stack-a|stack-b)\|' "$SQL_PROFILE_CAPTURE"
+  cmp -s "$profile" "$original"
+  if bash "$SCRIPT_DIR/../seed-entra-admin.sh" "$profile" check > "$log" 2>&1; then
+    echo "FAIL: missing self-verifier/transition cannot report converged group seed." >&2
+    exit 1
+  fi
+  grep -Fq human_verification_required "$log"
+done
+unset -f node
+(
+  cd "$SCRIPT_DIR/../../.."
+  command node --test tests/unit/entra-sql-bootstrap.test.mjs tests/unit/entra-admin-seed.test.mjs
+)
+echo "PASS: create/reuse SQL ownership, read-only plans/checks, coordinator dispatch/incomplete propagation, explicit credentials and bootstrap components."

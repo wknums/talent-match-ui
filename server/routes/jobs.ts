@@ -4,7 +4,7 @@ import type { AuthenticatedRequest } from '../middleware/auth.js'
 import { jobRepo, applicationRepo, userRepo, dlqRepo, jobSpecExtractionRepo } from '../storage/repos/index.js'
 import { auditService } from '../services/audit.js'
 import { ensureCorrelationId, mapAuthorizationError, sendAuthorizationError } from '../services/authorization-errors.js'
-import type { AggregatedResult, Job, JobConfigVersion, RubricEnvelope } from '../../src/types/index.js'
+import type { AggregatedResult, Job, JobConfigVersion } from '../../src/types/index.js'
 import { jobSpecExtractionService } from '../services/job-spec-extraction.js'
 import { createLegacyConversionProposal, isRubricV2, projectDesiredCriteria, projectLegacyRubric, projectMustHaves } from '../services/rubric-conversion.js'
 
@@ -81,8 +81,12 @@ async function enforceScopedJobAccess(
   return true
 }
 
-function resolveRubricPayload(rubric: unknown, mustHaves: any[] | undefined, desiredCriteria: any[] | undefined) {
-  const rubricEnvelope = isRubricV2(rubric) ? rubric as RubricEnvelope : undefined
+function resolveRubricPayload(
+  rubric: unknown,
+  mustHaves: JobConfigVersion['mustHaves'] | undefined,
+  desiredCriteria: JobConfigVersion['desiredCriteria'] | undefined,
+) {
+  const rubricEnvelope = isRubricV2(rubric) ? rubric : undefined
   return {
     rubric: rubricEnvelope ? projectLegacyRubric(rubricEnvelope) : Array.isArray(rubric) ? rubric : [],
     rubricEnvelope,
@@ -317,7 +321,10 @@ export function createJobsRouter() {
         return sendForbidden(req, res, 'Access denied to this job')
       }
 
-      const stats = await jobRepo.getJobStats(jobId, job.currentVersion)
+      const [stats, approvedConfig] = await Promise.all([
+        jobRepo.getJobStats(jobId, job.currentVersion),
+        jobRepo.getLatestApprovedConfig(jobId),
+      ])
       const createdByNameLookup = await buildCreatedByNameLookup()
       const extraction = job.currentVersion.extractionId
         ? await jobSpecExtractionRepo.getByConfigVersionId(job.currentVersion.versionId)
@@ -329,6 +336,7 @@ export function createJobsRouter() {
           ...job.currentVersion,
           extraction,
         },
+        hasApprovedRubric: Boolean(approvedConfig?.rubric.length),
         createdByName: createdByNameLookup.get(job.createdBy) || 'Unknown User',
         stats,
       })
@@ -383,15 +391,27 @@ export function createJobsRouter() {
         return sendApiError(req, res, 409, 'stale_version', 'stale_version: the current configuration has changed and must be reloaded before saving.')
       }
 
-      const rubricPayload = resolveRubricPayload(rubric, mustHaves, desiredCriteria)
+      if (rubric === undefined && job.currentVersion.rubricEnvelope
+        && (mustHaves !== undefined || desiredCriteria !== undefined)) {
+        return sendApiError(req, res, 400, 'validation_error',
+          'Submit the itemized rubric when updating its criteria.')
+      }
+
+      const rubricPayload = resolveRubricPayload(
+        rubric === undefined ? job.currentVersion.rubricEnvelope ?? job.currentVersion.rubric : rubric,
+        mustHaves,
+        desiredCriteria,
+      )
 
       const newVersion: JobConfigVersion = {
         versionId: randomUUID(),
         jobId,
         rubric: rubricPayload.rubric.length ? rubricPayload.rubric : job.currentVersion.rubric,
         rubricEnvelope: rubricPayload.rubricEnvelope,
-        mustHaves: rubricPayload.mustHaves.length ? rubricPayload.mustHaves : job.currentVersion.mustHaves,
-        desiredCriteria: rubricPayload.desiredCriteria.length ? rubricPayload.desiredCriteria : job.currentVersion.desiredCriteria || [],
+        mustHaves: rubricPayload.rubricEnvelope || Array.isArray(mustHaves)
+          ? rubricPayload.mustHaves : job.currentVersion.mustHaves,
+        desiredCriteria: rubricPayload.rubricEnvelope || Array.isArray(desiredCriteria)
+          ? rubricPayload.desiredCriteria : job.currentVersion.desiredCriteria || [],
         runsPerApplication: runsPerApplication || job.currentVersion.runsPerApplication,
         aggregationStrategy: aggregationStrategy || job.currentVersion.aggregationStrategy,
         longlistThreshold: longlistThreshold ?? job.currentVersion.longlistThreshold,

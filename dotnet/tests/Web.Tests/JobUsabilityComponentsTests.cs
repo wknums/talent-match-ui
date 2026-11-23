@@ -14,6 +14,11 @@ namespace TalentMatch.Web.Tests;
 
 public sealed class JobUsabilityComponentsTests : BunitContext
 {
+    public JobUsabilityComponentsTests()
+    {
+        Services.AddSingleton(PublicAuthConfiguration.Simple("http://localhost/"));
+    }
+
     [Fact]
     public void ReasoningProfileFieldsRenderAllBackendSupportedEfforts()
     {

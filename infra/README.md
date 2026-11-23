@@ -179,7 +179,296 @@ cancellation, finalization and retry. Query Store lock-wait totals alone cannot
 reconstruct a deadlock graph. Do not use `NOLOCK`, remove transactional fences,
 or add indexes as a substitute for this evidence.
 
+## Remote SQL Compatibility Tests (No Local Docker)
+
+[SQL compatibility tests](../.github/workflows/sql-compatibility.yml) is a
+separate, manually dispatched workflow on a disposable GitHub-hosted Ubuntu
+runner. It starts SQL Server 2022 bound to runner loopback, generates a
+temporary database password, runs the SQL Server concurrency/startup tests,
+and removes the container. It uses no Azure login, deployment profile, live
+database, or deployment command. Only TRX results are uploaded.
+
+The mixed-version test uses the **original reviewed legacy Entra Stack A ZIP**,
+not a rebuilt approximation. Supply a release tag in this repository whose
+asset is named `stack-a.zip`, plus the reviewed SHA-256 of that file. The job
+verifies the checksum and legacy build metadata before extracting or executing
+the package. Missing inputs, an unavailable package, skipped SQL tests, and a
+missing mixed-version result fail the job.
+
+Publishing the workflow/test sources and uploading the baseline ZIP are
+separate operator actions requiring review. Do not upload environment files,
+credentials or live data, and do not rerun the Azure deployment workflow to
+produce a baseline. Its package artifacts expire after one day; a retained
+release asset avoids that dependency. Confirm the selected archive represents
+the runtime whose compatibility matters; a historical deployment record alone
+does not establish what is currently deployed.
+
+After the reviewed workflow is registered on the default branch and the
+reviewed sources and baseline are available:
+
+```bash
+gh workflow run sql-compatibility.yml --repo wknums/talent-match-ui \
+  --ref <reviewed-test-ref> \
+  -f stack_a_release_tag=<reviewed-baseline-release> \
+  -f stack_a_sha256=<reviewed-stack-a-zip-sha256>
+```
+
+The test seeds synthetic administrator, disabled-user, scoped job/configuration,
+application and audit rows through the archived runtime, invokes Stack B's
+actual shared-schema initializer twice, and rechecks archived repository reads,
+application create/update/delete, and cross-stack writes. It also restarts the
+archived database initializer and then replays Stack B initialization. Only
+new uniquely named test databases are created and dropped.
+
+For a separately approved disposable SQL Server, the test also accepts
+`BULK_SCORING_TEST_SQLSERVER` pointing to `localhost,<port>` or
+`127.0.0.1,<port>` with initial database `master`,
+`STACK_A_COMPATIBILITY_ARCHIVE`, and `STACK_A_COMPATIBILITY_SHA256`.
+The mixed-version test rejects shared/non-loopback targets. Do not point the
+other SQL Server tests at a shared server either; they create/drop databases.
+
+This is schema/repository compatibility evidence, not live Entra, managed
+identity, SQL-administrator, network, or environment-wide rollout acceptance.
+The normal administration coordinator and its all-stack promotion gate remain
+unchanged.
+
 ## Deployment Commands
+
+### Understanding deployment output
+
+The wrapper keeps its JSON result and exit codes, and prints readable progress
+and error guidance to stderr. Terraform steps name the root and phase; package,
+settings and upload steps name the selected stack. A failure explains what
+stopped, a suggested correction, and which existing transition to preserve.
+
+For example, a missing Terraform input is reported as:
+
+```text
+[STEP] Planning changes for shared infrastructure
+[ERROR] Deployment stopped during Planning changes for shared infrastructure: Terraform is missing a required input.
+[INPUT] Missing Terraform variable: subscription_id
+[COMMAND] Exit code: 1
+[NEXT] Populate the named input through the selected profile and shared export helper; do not use another subscription or guessed value.
+```
+
+The JSON adds `failure` (`summary`, `action`, `failedStep`) and, for a failed
+child command, `commandFailure` (`step`, `exitCode`, `category`). SQL failures
+retain numeric error and batch-line details. Raw child output, Terraform plan
+values, credentials and SQL parameter values are not copied into these fields.
+Unknown failures are explicitly identified as unknown and require protected-log
+or read-only investigation; the wrapper does not guess a cause.
+Permission errors that explicitly name runtime Graph assignments or the wrapping
+key also include `commandFailure.permissionTargets` and an `[ACCESS]` line.
+For runtime Graph grants, see [consent-denied recovery](../docs/ENTRA_AUTHORIZATION.md#runtime-consent-denied-during-shared-apply);
+setting the consent flag is not an operator-role grant.
+
+`changed: true` means some recorded steps progressed, not that deployment
+succeeded. `ready: false` remains an incomplete deployment. Selected-runtime
+success explicitly distinguishes the deployed stack(s) from environment-wide
+administration readiness.
+
+### Stalled operations and interrupted execution
+
+The CLI starts asynchronous deployment without awaiting it at module top level.
+SQL helpers import coordinator functions back, so awaiting deployment during
+module evaluation would deadlock when the CLI loads those helpers. In that
+case SQL can be idle while a healthy journal heartbeat keeps the process alive;
+SQL query timeouts do not cover a blocked module import. A process started before
+this fix must be stopped before resuming the same profile/target; editing the
+script does not repair an already-running process.
+
+The coordinator reopens its application SQL connection after infrastructure
+preparation, rather than relying on the pool opened before potentially lengthy
+Terraform work. SQL queries have referenced outer deadlines and cancellation
+where supported, so a lost acquisition/query callback cannot leave an unresolved
+top-level await with no result. Pool acquisition is also limited to 30 seconds;
+initial connection wake-up retries retain their separate budget.
+
+Journal heartbeat renewal is bounded and remains referenced while deployment is
+active. A failed or unverifiable lease blocks later effects. Cleanup is bounded;
+if current state cannot be rechecked, output explicitly reports that uncertainty
+instead of claiming readiness or inventing completed steps.
+
+Limits are 3 minutes for an individual application SQL query, 20 seconds for an
+individual journal request, 30 seconds for connection/journal cleanup, 20 minutes
+for a Terraform/upload child command, 30 minutes for packaging, and 2 minutes for
+settings verification or profile synchronization. Child commands print `[WAIT]`
+elapsed-time messages every 30 seconds. On a command deadline the coordinator
+stops only its spawned process tree, not other deployment or application processes.
+If it cannot confirm termination, it reports that separately and must not be
+treated as safe to rerun concurrently.
+
+An interrupted apply/upload might already have changed resources. Keep the
+existing journal, inspect actual state and resume the same profile/target.
+Do not delete the journal, blindly repeat effects or use the previous
+`failureCode` as evidence that a later successful step failed. Existing verified
+checkpoints remain authoritative for recovery.
+
+### SQL administration journal prerequisite
+
+Entra-enabled apply uses a durable journal in the **application SQL
+database**, not Azure Blob Storage. Keep `SQL_SERVER_NAME`, `SQL_DATABASE_NAME`,
+`ENTRA_ADMIN_ENVIRONMENT_KEY` and `ENTRA_ADMIN_SQL_TARGET_KEY` in the selected
+untracked profile. The obsolete `ENTRA_ADMIN_TRANSITION_STATE_PATH` is not read.
+No new database or storage account is required.
+
+The deployment host needs approved SQL connectivity. Initial journal setup
+requires a database owner; later operators can use the dedicated deployment
+role while retaining the separate rights needed for actual deployment and
+verification. Runtime identities are denied access to the deployment schema.
+For a new managed database, the wrapper runs the approved SQL/network-only
+creation phase before opening the journal, then prepares shared identities under
+that journal. Existing Blob-backed transition history requires reviewed
+migration, not a fresh empty journal.
+See [SQL journal permissions, recovery and migration](../docs/ENTRA_AUTHORIZATION.md#sql-deployment-journal).
+
+### New-environment deployment order
+
+The same environment profile drives both initial provisioning and later updates:
+
+1. Validate the CLI tenant/subscription and selected administrator. An explicit
+   ARM 404 can establish SQL absence; permission errors, timeouts and malformed
+   responses cannot authorize creation.
+2. With `AZ_SQL_REUSE=FALSE` and `ALLOW_CREATE_AZURE_SQL=TRUE`, provision only the
+   managed SQL foundation and requested SQL private connectivity using the
+   existing shared Terraform workspace. The initial SQL administrator must be
+   the approved interactive operator identified by the profile; an existing
+   administrator is preserved. Updates, deletions, replacements and recreation
+   of previously deleted managed resources are rejected by the bootstrap guard.
+3. Persist SQL outputs and stable journal keys back to the selected profile.
+   Connect to SQL and initialize/acquire the deployment journal.
+4. If this is an initial environment with no prior application bootstrap
+   authority, create remaining shared registrations/identities under the journal,
+   persist their generated IDs, and run full directory/runtime preflight.
+   Approved runtime Graph grants are deferred until their exact identities are
+   known. Existing authority with missing identity coordinates is not treated as
+   permission to create replacements.
+5. Prepare runtime settings and exact-SID SQL workload users/roles before
+   application startup, package/deploy the selected stack(s), and verify the
+   uploaded build. SQL connectivity, initial redirects, role IDs, deployment
+   permissions, source-connector prerequisites and any required human verification
+   remain prerequisites; the script does not weaken network or consent policies.
+   With `AZ_SQL_BOOTSTRAP_ENABLED=FALSE`, missing workload users/roles must be
+   provisioned by an approved SQL operator; the wrapper will not grant them.
+
+SQL workload access is granted to each included **runtime managed identity**,
+not the SPA, Microsoft 365 connector, or signed-in application user:
+
+| Database role | Why both Stack A and Stack B need it |
+| --- | --- |
+| `db_datareader` | Read application data |
+| `db_datawriter` | Insert, update and delete application data through normal application operations |
+| `db_ddladmin` | Run the existing startup schema/migration operations |
+| `talentmatch_deployment_restricted` | Deny access to the deployment journal despite the application database roles |
+
+The approved provisioning path already creates missing exact-SID users and
+grants these memberships idempotently before uploading the selected runtime.
+It never grants runtime `db_owner`. `STACK_TARGET=both` checks/provisions both
+included identities even when the deployment command selects only `stack-b`.
+Failures report the SQL target, identity name, object ID and missing roles.
+
+For managed identities/service principals, the contained SQL user's binary SID
+represents the **application/client ID**, not the Entra service-principal object ID.
+The coordinator verifies both IDs against the live Azure identity, uses the
+client ID for SQL lookup/creation and journal restrictions, and keeps the object
+ID for Graph evidence. Existing matching SQL users and role memberships are
+reused, not dropped or recreated. A same-name user with a genuinely different
+client-ID SID still blocks provisioning rather than being adopted by name.
+See [Microsoft's CREATE USER SID reference](https://learn.microsoft.com/sql/t-sql/statements/create-user-transact-sql#sid--sid).
+
+`AZ_SQL_BOOTSTRAP_ENABLED=TRUE` enables only user/role provisioning (and creation
+of the empty `talentmatch` schema if absent). It does not create/recreate a
+database, initialize application tables, seed rows, or delete/truncate/drop
+application data. It is **not** a switch that disables the deployment's separate
+schema migrations or application startup initialization. `db_ddladmin` permits
+DDL; do not interpret the provisioning step's data-preserving behavior as a
+guarantee that every future application migration is non-destructive.
+
+For a new **Stack B-only environment**, set `STACK_TARGET=stack-b` before the
+first deployment and use the `stack-b` command target. If the profile includes
+both stacks, initial administration establishment or administrator changes still
+require all included runtimes. `stack-b-only` cannot create shared SQL.
+`AZ_SQL_REUSE=TRUE` requires the selected server/database to exist already.
+Fresh `plan` performs read-only discovery and reports `bootstrapRequired` and the
+planned stages; it does not initialize Terraform, write profiles or create SQL.
+
+### Updating Stack B without changing administration
+
+With `STACK_TARGET=both`, a `stack-b` apply can update only Stack B when the
+committed administrator selection and actual SQL administrator are unchanged.
+It preserves the authority version and does not deploy/start Stack A, require
+Stack A's runtime metadata, switch SQL administration, perform authority CAS or
+retire grants. It still validates the included runtime identities and required
+Graph permissions.
+
+Success is scoped explicitly as `scope: "selected-runtime-deployment"`,
+`deployedStacks: ["stack-b"]`, `ready: true`, and `administrationReady: false`.
+This confirms the requested runtime deployment, not an environment-wide
+administration migration. The existing journal and its pending global candidate
+are retained. Interrupted uploads use the recorded artifact version/digest;
+later ordinary applies package a new selected-runtime build.
+
+The runtime Terraform inputs retain the shared integration subnet, SQL target,
+cross-client IDs and enabled telemetry. Missing required subnet or telemetry
+outputs stop the deployment rather than removing those settings.
+
+### Entra runtime consent prerequisite
+
+When `APP_AUTH_MODE=entra`, each runtime managed identity included by
+`STACK_TARGET` needs these Microsoft Graph **application** permissions to verify
+product administration, in both individual and group administrator modes:
+`GroupMember.Read.All`, `User.Read.All`, and `Application.Read.All`.
+
+Before running `plan` or `apply`, obtain approval and choose one grant owner:
+
+| Grant owner | Selected untracked profile setting | Required action |
+| --- | --- | --- |
+| Terraform | `ENTRA_GRANT_RUNTIME_READER_CONSENT=TRUE` | Only after explicit live approval, allow the fenced prepare stage to create the approved missing assignments for the selected runtime identities. The operator also needs separately authorized directory permissions; the flag does not grant those rights. |
+| Manual administrator | `ENTRA_GRANT_RUNTIME_READER_CONSENT=FALSE` | Have an authorized directory administrator provision and verify all three permissions before preflight. Use the [manual runtime-permissions procedure](../docs/ENTRA_AUTHORIZATION.md#manual-runtime-managed-identity-permissions). |
+
+An unset or blank flag behaves as `FALSE`: existing consent is required, not
+automatically granted. Set the value in the selected untracked environment file;
+the loader clears inherited shell values before loading that file. Keep committed
+templates blank. Code/design approval and Azure Contributor access are not
+authorization to grant tenant-wide Graph permissions.
+
+Do not enable Terraform creation against independently managed existing
+assignments. Do not turn the flag off while Terraform owns assignments: that
+plans their removal and the administration plan guard rejects it. Ownership
+changes or imports require a separately reviewed procedure.
+
+`STACK_TARGET` determines the administration inventory, not the command's final
+target argument. With `STACK_TARGET=both`, even `apply stack-b` or
+`apply stack-b-only` checks both runtime identities. Supply the included stacks'
+`ENTRA_RUNTIME_READER_STACK_A_PRINCIPAL_ID` /
+`ENTRA_RUNTIME_READER_STACK_B_PRINCIPAL_ID` and their `_CLIENT_ID` counterparts.
+Principal IDs identify consent targets; client IDs select runtime identities.
+Do not narrow an existing environment's `STACK_TARGET` merely to bypass a failed
+check on the other included runtime.
+
+For Entra authentication, `plan` runs a **read-only administration preflight**,
+not a Terraform change plan. It never grants consent. With the approved `TRUE`
+opt-in, missing consent is reported as `runtime_consent` incomplete; this is not
+readiness certification. Apply must verify live grants, Terraform ownership and
+the exact managed identities before changing stack infrastructure.
+See the [authorization runbook](../docs/ENTRA_AUTHORIZATION.md#permissions-and-consent-are-separate)
+and [configuration reference](../CONFIGURATION.md#microsoft-entra-product-authentication).
+
+### Application tenant versus Microsoft 365 source tenant
+
+The runtime permissions above belong in the **application/product tenant**
+identified by `AZURE_TENANT_ID`. Keep the deployment CLI authenticated to that
+tenant and select the profile's `AZURE_SUBSCRIPTION_ID`.
+
+The optional Microsoft 365 source tenant can be different. Its administrator
+separately approves the multi-tenant connector's delegated `Files.Read.All` and
+`Sites.Read.All` permissions, and the recruiter connects an account with access
+to the source folder. The connector registration and hosting managed-identity
+federation remain in the application tenant. Keep
+`MICROSOFT365_SOURCE_AUTHORITY=https://login.microsoftonline.com/organizations`;
+do not replace `AZURE_TENANT_ID` or switch the deployment CLI to the source
+tenant to fix runtime consent. No separate source-tenant deployment setting is
+required. See the [Microsoft 365 administrator handoff](../docs/M365_ADMIN_SHAREPOINT_BULK_SCORING_GUIDE.md#3-who-performs-each-action).
 
 ### Local / CLI Deployment
 
@@ -208,7 +497,39 @@ or add indexes as a substitute for this evidence.
 | `env-file` | `.env_local`, `.env_qa`, `.env_prod` |
 | `tf-environment` | `dev`, `test`, `prod` |
 | `action` | `plan`, `apply` |
-| `target` | `shared-only`, `stack-a`, `stack-b`, `both` |
+| `target` | `shared-only`, `stack-a`, `stack-b`, `stack-b-only`, `both` |
+
+### Troubleshooting: `runtime_consent_missing`
+
+```text
+[administration] runtime_consent_missing: normal apply is incomplete; no readiness certification.
+```
+
+This means at least one runtime identity included by `STACK_TARGET` lacks at
+least one of the three product Graph application permissions. It is not a
+Microsoft 365 source-consent error, nor an Azure CLI tenant-mismatch error.
+
+1. Confirm the application tenant, included identities and client/principal ID
+   pairs against the approved deployment inventory. Check both identities when
+   `STACK_TARGET=both`, even if deploying only Stack B.
+2. Resolve the [grant-ownership decision](#entra-runtime-consent-prerequisite):
+   either obtain explicit approval for Terraform-managed missing grants and set
+   `ENTRA_GRANT_RUNTIME_READER_CONSENT=TRUE` in the selected profile, or keep it
+   `FALSE` and have the directory administrator provision the missing grants.
+   Do not mix ownership or change the Microsoft 365 source settings.
+3. Rerun read-only preflight with the same profile and target, then run apply
+   only through the approved deployment process. For example, with `.env_qa`:
+
+   ```bash
+   ./infra/scripts/deploy.sh .env_qa test plan stack-b
+   ./infra/scripts/deploy.sh .env_qa test apply stack-b
+   ```
+
+With the approved `TRUE` setting, preflight can still report pending consent
+before apply creates and verifies it; that output is not proof of readiness.
+If ownership, identity readback or another check fails, stop and follow the
+[authorization runbook](../docs/ENTRA_AUTHORIZATION.md), rather than bypassing
+the gate or granting broader permissions.
 
 ## Full Local Azure Deployment (Infra + Packaging + App Deploy)
 
@@ -220,13 +541,14 @@ This runbook mirrors the CI workflow but executes manually from your terminal.
 - Run from repo root.
 - Use Git Bash on Windows.
 - Target environment profile exists (`.env_local`, `.env_qa`, or `.env_prod`).
+- For Entra authentication, complete the [runtime-consent prerequisite](#entra-runtime-consent-prerequisite).
 
 ```bash
-# Authenticate and select subscription
-az login
+# Authenticate to the profile's application tenant, not the M365 source tenant
+az login --tenant "<AZURE_TENANT_ID-from-profile>"
 
-# Optional but recommended: set your active subscription explicitly
-az account set --subscription "<subscription-id-or-name>"
+# Select the profile's subscription explicitly
+az account set --subscription "<AZURE_SUBSCRIPTION_ID-from-profile>"
 ```
 
 ### Stack A: Full Deploy (Shared Infra + Stack A Infra + Package + Zip Deploy)
@@ -258,7 +580,7 @@ az account set --subscription "<subscription-id-or-name>"
 Stack B packaging requires the SDK selected by the repository's `global.json`.
 It audits all solution dependencies and fails on any known NuGet advisory or
 unavailable audit data. The self-contained Linux x64 artifact includes the pinned
-.NET and ASP.NET Core 10.0.13 runtime, so it does not depend on App Service receiving
+.NET and ASP.NET Core 10.0.14 runtime, so it does not depend on App Service receiving
 that shared-runtime patch first. Keep the existing `dotnet TalentMatch.Web.Server.dll`
 startup command. Runtime security updates require repackaging and redeployment;
 they are not inherited automatically from the platform's shared runtime.

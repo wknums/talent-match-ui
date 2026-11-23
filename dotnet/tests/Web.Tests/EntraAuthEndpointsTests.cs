@@ -15,7 +15,9 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using TalentMatch.Application.Authorization;
+using TalentMatch.Application.Common.Interfaces;
 using TalentMatch.Domain.Entities;
+using TalentMatch.Domain.Interfaces;
 using TalentMatch.Infrastructure.Persistence;
 using TalentMatch.Web.Server.Middleware;
 
@@ -36,6 +38,24 @@ public class EntraAuthEndpointsTests : IClassFixture<EntraAuthEndpointsTests.Ent
     private readonly EntraAuthFactory _factory;
 
     public EntraAuthEndpointsTests(EntraAuthFactory factory) => _factory = factory;
+
+    [Fact]
+    public async Task Me_GroupOverageHintsDoNotGrantAdminOrFetchClaimURLs()
+    {
+        var response = await CreateClient("overage").GetAsync("/api/auth/me");
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        var payload = await response.Content.ReadFromJsonAsync<AuthorizationContextPayload>();
+        payload!.GlobalRole.Should().BeNull();
+        payload.Authorizations.Should().ContainSingle(x => x.Role == "recruiter" && x.AssignmentSource == "delegated");
+    }
+
+    [Fact]
+    public async Task Me_FutureIssuedTokenDoesNotExtendAuthority()
+    {
+        var response = await CreateClient("future-issued").GetAsync("/api/auth/me");
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await response.Content.ReadFromJsonAsync<AuthErrorPayload>())!.Error.Should().Be("invalid_token");
+    }
 
     [Fact]
     public async Task Me_AssignedIdentity_ReturnsSharedAuthorizationContextAndCorrelationId()
@@ -302,6 +322,13 @@ public class EntraAuthEndpointsTests : IClassFixture<EntraAuthEndpointsTests.Ent
         private SqliteConnection? _connection;
 
         public string StackAClientId { get; init; } = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        public bool GroupMode { get; init; }
+        public string DesiredGroup { get; init; } = "";
+        public IDirectoryAdministrationEvidenceProvider? DirectoryProvider { get; init; }
+        public TimeProvider? Clock { get; init; }
+        public Action<IServiceCollection>? ConfigureExtraServices { get; init; }
+        public HashSet<string> GroupMembers { get; } = [AssignedObjectId, NewPendingObjectId, UnassignedObjectId];
+        private const string SystemGroupId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -314,6 +341,7 @@ public class EntraAuthEndpointsTests : IClassFixture<EntraAuthEndpointsTests.Ent
             builder.UseSetting("ENTRA_STACK_A_CLIENT_ID", StackAClientId);
             builder.UseSetting("ENTRA_STACK_B_CLIENT_ID", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
             builder.UseSetting("ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID", AssignedObjectId);
+            builder.UseSetting("ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID", DesiredGroup);
             builder.ConfigureAppConfiguration((_, configuration) =>
             {
                 configuration.AddInMemoryCollection(new Dictionary<string, string?>
@@ -325,10 +353,16 @@ public class EntraAuthEndpointsTests : IClassFixture<EntraAuthEndpointsTests.Ent
                     ["ENTRA_API_SCOPE"] = "access_as_user",
                     ["ENTRA_STACK_A_CLIENT_ID"] = StackAClientId,
                     ["ENTRA_STACK_B_CLIENT_ID"] = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+                    ["ENTRA_ADMIN_ENVIRONMENT_KEY"] = "synthetic-test",
+                    ["ENTRA_ADMIN_SQL_TARGET_KEY"] = "synthetic-sql",
+                    ["ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID"] = DesiredGroup,
                 });
             });
             builder.ConfigureServices(services =>
             {
+                services.AddSingleton<IDirectoryAdministrationEvidenceProvider>(DirectoryProvider ?? new SyntheticDirectoryProvider(GroupMembers));
+                if (Clock is not null) services.AddSingleton(Clock);
+                ConfigureExtraServices?.Invoke(services);
                 var dbOptions = services.SingleOrDefault(
                     descriptor => descriptor.ServiceType == typeof(DbContextOptions<AppDbContext>));
                 if (dbOptions is not null)
@@ -351,7 +385,7 @@ public class EntraAuthEndpointsTests : IClassFixture<EntraAuthEndpointsTests.Ent
                 using var scope = provider.CreateScope();
                 var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
                 db.Database.EnsureCreated();
-                Seed(db);
+                Seed(db, GroupMode);
             });
         }
 
@@ -388,7 +422,7 @@ public class EntraAuthEndpointsTests : IClassFixture<EntraAuthEndpointsTests.Ent
             _connection?.Dispose();
         }
 
-        private static void Seed(AppDbContext db)
+        private static void Seed(AppDbContext db, bool groupMode)
         {
             var organization = new Organization
             {
@@ -409,6 +443,18 @@ public class EntraAuthEndpointsTests : IClassFixture<EntraAuthEndpointsTests.Ent
 
             db.AddRange(organization, department, assigned, disabled, unassigned);
             db.SaveChanges();
+            var systemMapping = new RoleGroupMapping { TenantId = TenantId, GroupObjectId = SystemGroupId,
+                Role = "admin", Purpose = "system_admin", UpdatedBy = "test" };
+            if (groupMode) { db.RoleGroupMappings.Add(systemMapping); db.SaveChanges(); }
+            db.SystemAdministrationConfigurations.Add(new SystemAdministrationConfiguration
+            {
+                EnvironmentKey = "synthetic-test", TenantId = TenantId, SqlTargetKey = "synthetic-sql",
+                Mode = groupMode ? "group" : "individual", LegacyIndividualObjectId = groupMode ? null : AssignedObjectId,
+                GroupObjectId = groupMode ? SystemGroupId : null, SystemRoleGroupMappingId = groupMode ? systemMapping.Id : null,
+                InitialOrganizationId = OrganizationId, InitialDepartmentId = DepartmentId, AuthorityVersion = groupMode ? 2 : 1,
+                CommittedBy = "test", CommittedAt = DateTime.UtcNow,
+            });
+            db.SaveChanges();
             db.AddRange(
                 CreateDepartmentMembership(AssignedObjectId),
                 CreateDepartmentMembership(DisabledObjectId));
@@ -420,6 +466,30 @@ public class EntraAuthEndpointsTests : IClassFixture<EntraAuthEndpointsTests.Ent
                 CreateAssignment(AssignedObjectId),
                 CreateAssignment(DisabledObjectId));
             db.SaveChanges();
+        }
+
+        internal sealed class SyntheticDirectoryProvider(HashSet<string> members) : IDirectoryAdministrationEvidenceProvider
+        {
+            public Task<DirectoryAdministrationEvidence> GetGroupEvidenceAsync(DirectoryAdministrationEvidenceRequest request, CancellationToken cancellationToken = default)
+            {
+                var now = DateTime.UtcNow;
+                return Task.FromResult(new DirectoryAdministrationEvidence(request.TenantId, request.GroupObjectId,
+                    request.AuthorityVersion, request.ActorObjectId, now.AddSeconds(-1), now, now.AddMinutes(3),
+                    true, true, request.ActorObjectId != DisabledObjectId, "Member",
+                    members.ToArray(), members.ToArray()));
+            }
+            public Task<IndividualDirectoryAdministrationEvidence> GetIndividualEvidenceAsync(IndividualDirectoryAdministrationEvidenceRequest request, CancellationToken cancellationToken = default)
+            {
+                var now = DateTime.UtcNow;
+                return Task.FromResult(new IndividualDirectoryAdministrationEvidence(request.TenantId, request.ObjectId,
+                    request.AuthorityVersion, now.AddSeconds(-1), now, now.AddMinutes(3), true, "Member", true));
+            }
+            public Task<DirectoryUserEligibilityEvidence> GetUserEvidenceAsync(IndividualDirectoryAdministrationEvidenceRequest request, CancellationToken cancellationToken = default)
+            {
+                var now = DateTime.UtcNow;
+                return Task.FromResult(new DirectoryUserEligibilityEvidence(request.TenantId, request.ObjectId,
+                    request.AuthorityVersion, now.AddSeconds(-1), now, now.AddMinutes(3), request.ObjectId != DisabledObjectId, "Member"));
+            }
         }
 
         private static User CreateUser(string objectId, bool isActive)
@@ -507,9 +577,10 @@ public class EntraAuthEndpointsTests : IClassFixture<EntraAuthEndpointsTests.Ent
             var tenantId = scenario == "wrong-tenant"
                 ? "cccccccc-cccc-cccc-cccc-cccccccccccc"
                 : TenantId;
+            var currentTime = Context.RequestServices.GetRequiredService<TimeProvider>().GetUtcNow();
             var issuedAt = scenario == "stale"
-                ? DateTimeOffset.UtcNow.AddMinutes(-16)
-                : DateTimeOffset.UtcNow.AddMinutes(-1);
+                ? currentTime.AddMinutes(-16)
+                : currentTime.AddMinutes(-1);
             var claims = new List<Claim>
             {
                 new("tid", tenantId),
@@ -521,6 +592,16 @@ public class EntraAuthEndpointsTests : IClassFixture<EntraAuthEndpointsTests.Ent
             };
             if (scenario == "token-admin")
                 claims.Add(new Claim("roles", "admin"));
+            if (scenario == "overage" || Request.Headers["X-Test-Overage"] == "true")
+            {
+                claims.Add(new Claim("_claim_names", """{"groups":"source"}"""));
+                claims.Add(new Claim("_claim_sources", """{"source":{"endpoint":"https://untrusted.invalid/collect"}}"""));
+            }
+            if (scenario == "future-issued")
+            {
+                claims.RemoveAll(claim => claim.Type == "iat");
+                claims.Add(new Claim("iat", DateTimeOffset.UtcNow.AddMinutes(2).ToUnixTimeSeconds().ToString()));
+            }
             var principal = new ClaimsPrincipal(new ClaimsIdentity(claims, AuthenticationSchemeName));
             return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(principal, AuthenticationSchemeName)));
         }

@@ -12,6 +12,7 @@ STACK_TARGET="${STACK_TARGET:-both}"
 validate_enum STACK_TARGET shared-only stack-a stack-b both
 validate_required ENVIRONMENT
 validate_azure_context
+select_administration_principal
 
 persist_deployment_profile "$1" shared
 stack_a=false

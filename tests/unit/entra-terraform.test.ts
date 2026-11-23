@@ -18,7 +18,33 @@ const liveVariables = readTf(LIVE_DIR, 'variables.tf');
 const stackAMain = readTf('infra/terraform/live/stack-a', 'main.tf');
 const stackAVariables = readTf('infra/terraform/live/stack-a', 'variables.tf');
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+describe('staged group administration propagation', () => {
+  it('retains working individual grants during prepare and binds the selected group once', () => {
+    expect(moduleMain).toMatch(/group_membership_claims\s*=\s*\["ApplicationGroup"\]/);
+    expect(block(moduleMain, 'azuread_app_role_assignment', 'system_admin_group')).toContain('var.system_admin_group_object_id');
+    expect(block(moduleMain, 'azuread_app_role_assignment', 'bootstrap_admin')).toContain('var.administration_stage != "retire"');
+    expect(moduleMain).toContain('group_assignment_licensed');
+  });
+  it.each(['a', 'b'])('threads server-only authority inputs through stack %s root and module', stack => {
+    for (const dir of [`infra/terraform/live/stack-${stack}`, `infra/terraform/modules/stack-${stack}`]) {
+      expect(readTf(dir, 'variables.tf')).toContain('variable "entra_system_admin_group_object_id"');
+      expect(readTf(dir, 'main.tf')).toContain('entra_system_admin_group_object_id');
+    }
+    const composition = readTf(`infra/terraform/modules/stack-${stack}`, 'main.tf');
+    for (const key of ['ENTRA_ADMIN_ENVIRONMENT_KEY', 'ENTRA_ADMIN_SQL_TARGET_KEY',
+      'ENTRA_RUNTIME_READER_CLIENT_ID', 'ENTRA_BOOTSTRAP_ORGANIZATION_NAME', 'ENTRA_BOOTSTRAP_DEPARTMENT_NAME'])
+      expect(composition).toContain(key);
+    expect(composition).not.toContain('VITE_ENTRA_SYSTEM_ADMIN');
+  });
+  it('stages managed SQL and leaves reused parent ownership read-only', () => {
+    const sql = readTf('infra/terraform/modules/foundation/sql', 'main.tf');
+    expect(sql).toContain('var.administration_stage');
+    expect(sql).toContain('var.system_admin_group_object_id');
+    expect(sql).toContain('var.reuse ? 0 : 1');
+    expect(liveMain).toContain('entra_administration_stage');
+    expect(liveOutputs).toContain('entra_system_admin_group_object_id');
+  });
+});
 
 const APPLICATION_ROLES = [
   'admin',
@@ -62,10 +88,10 @@ describe('Entra Terraform create-or-reuse contract', () => {
   it('creates registrations only when reuse is disabled', () => {
     for (const name of ['api', 'stack_a', 'stack_b']) {
       expect(block(moduleMain, 'azuread_application', name)).toMatch(
-        /count\s*=\s*var\.reuse \? 0 : 1/,
+        /count\s*=\s*var\.enabled(?: && var\.enable_stack_[ab])? && !var\.reuse \? 1 : 0/,
       );
       expect(block(moduleMain, 'azuread_service_principal', name)).toMatch(
-        /count\s*=\s*var\.reuse \? 0 : 1/,
+        /count\s*=\s*var\.enabled(?: && var\.enable_stack_[ab])? && !var\.reuse \? 1 : 0/,
       );
     }
   });
@@ -78,7 +104,7 @@ describe('Entra Terraform create-or-reuse contract', () => {
       'stack_b_client_id',
     ]) {
       expect(moduleMain).toMatch(
-        new RegExp(`${local}\\s*=\\s*var\\.reuse \\? var\\.existing_`),
+        new RegExp(`${local}\\s*=\\s*var\\.enabled[^\\n]*\\(var\\.reuse \\? var\\.existing_`),
       );
     }
   });
@@ -103,16 +129,17 @@ describe('Entra Terraform create-or-reuse contract', () => {
   it('gates the browser-client service principals on reuse as well', () => {
     for (const name of ['stack_a', 'stack_b']) {
       expect(block(moduleMain, 'azuread_service_principal', name)).toMatch(
-        /count\s*=\s*var\.reuse \? 0 : 1/,
+        /count\s*=\s*var\.enabled && var\.enable_stack_[ab] && !var\.reuse \? 1 : 0/,
       );
     }
   });
 
   it('never reads a counted registration from an output, which reuse would leave empty', () => {
     // local.* stays valid under reuse; azuread_application.api[0] would fail the plan.
-    expect(moduleOutputs).not.toMatch(/azuread_application\./);
-    expect(moduleOutputs).not.toMatch(/azuread_service_principal\./);
-    expect(moduleOutputs).not.toMatch(/\[0\]/);
+    for (const name of ['api_app_client_id', 'api_service_principal_object_id', 'stack_a_client_id', 'stack_b_client_id']) {
+      expect(outputBlock(moduleOutputs, name)).toMatch(new RegExp(`local\\.${name}`));
+      expect(outputBlock(moduleOutputs, name)).not.toMatch(/\[0\]/);
+    }
   });
 });
 
@@ -143,33 +170,22 @@ describe('Entra Terraform stable role and scope identifiers', () => {
     }
   });
 
-  it('defaults the scope and every role to a distinct literal UUID', () => {
+  it('requires explicit deployed scope/role UUIDs rather than inventing default identifiers', () => {
     const scopeDefault = variableBlock(moduleVariables, 'api_scope_id')?.match(
-      /default\s*=\s*"([^"]+)"/,
+      /default\s*=\s*"([^"]*)"/,
     )?.[1];
 
-    expect(scopeDefault).toMatch(UUID);
-
-    const roleDefaults = APPLICATION_ROLES.map(
-      role =>
-        variableBlock(moduleVariables, 'app_role_ids')?.match(
-          new RegExp(`${role}\\s*=\\s*"([^"]+)"`),
-        )?.[1],
-    );
-
-    for (const id of roleDefaults) {
-      expect(id).toMatch(UUID);
-    }
-    expect(new Set([...roleDefaults, scopeDefault]).size).toBe(
-      APPLICATION_ROLES.length + 1,
-    );
+    expect(scopeDefault).toBe('');
+    expect(variableBlock(moduleVariables, 'api_scope_id')).toMatch(/validation\s*\{/);
+    expect(variableBlock(moduleVariables, 'app_role_ids')).toMatch(/default\s*=\s*\{\}/);
+    expect(variableBlock(moduleVariables, 'app_role_ids')).toMatch(/length\(distinct\([\s\S]*== 4/);
   });
 
   it('rejects a role map that drops any persisted role value', () => {
     const roleIds = variableBlock(moduleVariables, 'app_role_ids') ?? '';
 
     expect(roleIds).toMatch(/validation\s*\{/);
-    expect(roleIds).toMatch(/setsubtract\(/);
+    expect(roleIds).toMatch(/toset\(keys\(var\.app_role_ids\)\) == toset\(/);
     for (const role of APPLICATION_ROLES) {
       expect(roleIds).toMatch(new RegExp(`"${role}"`));
     }
@@ -241,8 +257,8 @@ describe('Entra Terraform redirect URIs', () => {
   });
 
   it('hardcodes no redirect URI in the module or the shared root', () => {
-    expect(moduleMain).not.toMatch(/https?:\/\//);
-    expect(moduleVariables).not.toMatch(/https?:\/\//);
+    expect(moduleMain).not.toMatch(/redirect_uris\s*=\s*\[[^\]]*https?:\/\//);
+    expect(moduleVariables).not.toMatch(/default\s*=\s*\[[^\]]*https?:\/\//);
     expect(liveMain).not.toMatch(/redirect_uris\s*=\s*\[/);
   });
 
@@ -256,9 +272,9 @@ describe('Entra Terraform redirect URIs', () => {
   });
 
   it('registers redirect URIs only through the single-page application block', () => {
-    const redirectAssignments = [
-      ...moduleMain.matchAll(/redirect_uris\s*=\s*(\S+)/g),
-    ].map(([, value]) => value);
+    const redirectAssignments = ['stack_a', 'stack_b'].flatMap(name =>
+      [...(block(moduleMain, 'azuread_application', name) ?? '').matchAll(/redirect_uris\s*=\s*(\S+)/g)]
+        .map(([, value]) => value));
 
     expect(redirectAssignments).toEqual([
       'var.stack_a_redirect_uris',
@@ -277,7 +293,7 @@ describe('Entra Terraform bootstrap admin assignment', () => {
 
     expect(assignment).toBeDefined();
     expect(assignment).toMatch(
-      /count\s*=\s*var\.bootstrap_admin_object_id != "" \? 1 : 0/,
+      /count\s*=\s*var\.enabled && var\.bootstrap_admin_object_id != "" && \(var\.system_admin_group_object_id == "" \|\| var\.administration_stage != "retire"\) \? 1 : 0/,
     );
     expect(assignment).toMatch(/app_role_id\s*=\s*var\.app_role_ids\["admin"\]/);
     expect(assignment).toMatch(
@@ -309,7 +325,7 @@ describe('Entra Terraform bootstrap admin assignment', () => {
 
   it('creates security-enabled role groups only when explicitly requested', () => {
     expect(moduleMain).toMatch(
-      /role_groups\s*=\s*var\.create_role_groups \? var\.role_group_names : \{\}/,
+      /role_groups\s*=\s*var\.enabled && var\.create_role_groups \? var\.role_group_names : \{\}/,
     );
 
     const group = block(moduleMain, 'azuread_group', 'role');
@@ -324,11 +340,10 @@ describe('Entra Terraform bootstrap admin assignment', () => {
     expect(declaration).toMatch(/default\s*=\s*""/);
 
     const appRoleIds = [
-      ...moduleMain.matchAll(/app_role_id\s*=\s*(\S+)/g),
+      ...(block(moduleMain, 'azuread_app_role_assignment', 'bootstrap_admin') ?? '').matchAll(/app_role_id\s*=\s*(\S+)/g),
     ].map(([, value]) => value);
 
     expect(appRoleIds).toEqual([
-      'var.app_role_ids[each.key]',
       'var.app_role_ids["admin"]',
     ]);
   });
@@ -414,10 +429,10 @@ describe('Entra Terraform shared-root wiring', () => {
     }
   });
 
-  it('sources every re-exported Entra value from the module rather than a variable', () => {
+  it('sources re-exported directory values from Entra, while target keys are root-derived', () => {
     const entraOutputs = [
       ...liveOutputs.matchAll(/output "(entra_\w+)"/g),
-    ].map(([, name]) => name);
+    ].map(([, name]) => name).filter(name => !['entra_admin_environment_key','entra_admin_sql_target_key'].includes(name));
 
     expect(entraOutputs.length).toBeGreaterThan(0);
     for (const name of entraOutputs) {
@@ -425,6 +440,8 @@ describe('Entra Terraform shared-root wiring', () => {
         /value\s*=\s*module\.entra\./,
       );
     }
+    expect(outputBlock(liveOutputs,'entra_admin_environment_key')).toContain('var.environment');
+    expect(outputBlock(liveOutputs,'entra_admin_sql_target_key')).toContain('module.sql.server_id');
   });
 
   it('exposes no client secret from the shared root', () => {

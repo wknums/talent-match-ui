@@ -187,6 +187,9 @@ describe('Stack A Entra authentication contract', () => {
     expect(response.status).toBe(200)
     expect(response.headers.get('x-correlation-id')).toMatch(/^[0-9a-f-]{36}$/i)
     await expect(response.json()).resolves.toEqual({
+      administrationMode: 'individual',
+      authorityVersion: 0,
+      adminEntitlement: null,
       userId: assignedObjectId,
       tenantId,
       objectId: assignedObjectId,

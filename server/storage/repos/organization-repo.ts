@@ -17,6 +17,7 @@ import {
   type UpdateDepartmentRequest,
 } from '../../services/organization-admin.js'
 import type { StorageExecutor } from '../types.js'
+import { readAuthority as readOrganizationAuthority } from './access-management-repo.js'
 
 const asIso = (value: any) => value?.toISOString?.() ?? value
 
@@ -25,48 +26,31 @@ interface StoredOrganizationAuthority {
   organizationAdminIds: string[]
 }
 
-async function readOrganizationAuthority(
-  executor: StorageExecutor,
-  actor: OrganizationAdminActor,
-): Promise<StoredOrganizationAuthority> {
-  const user = await executor.request()
-    .input('tenantId', sql.NVarChar, actor.tenantId)
-    .input('objectId', sql.NVarChar, actor.objectId)
-    .query(`SELECT Id, IsActive FROM ${lockedTable('Users')}
-      WHERE AuthenticationProvider = 'entra' AND EntraTenantId = @tenantId AND EntraObjectId = @objectId`)
-  if (!user.recordset[0] || !(user.recordset[0].IsActive === true || user.recordset[0].IsActive === 1)) {
-    throw new OrganizationAdminError('forbidden', 'The actor is not an active Entra identity.', 403)
-  }
-  const assignments = await executor.request()
-    .input('tenantId', sql.NVarChar, actor.tenantId)
-    .input('objectId', sql.NVarChar, actor.objectId)
-    .input('userId', sql.NVarChar, user.recordset[0].Id)
-    .query(`SELECT ra.Role, ra.OrganizationId FROM ${lockedTable('RoleAssignments', 'ra')}
-      WHERE ra.TenantId = @tenantId AND ra.UserObjectId = @objectId AND ra.Status = 'active'
-        AND (ra.Role = 'admin' OR (ra.Role = 'organization_admin' AND EXISTS (
-          SELECT 1 FROM ${T('OrganizationMemberships')} om
-          WHERE om.UserId = @userId AND om.OrganizationId = ra.OrganizationId AND om.Status = 'active'
-        )))`)
-  return {
-    globalAdmin: assignments.recordset.some(row => row.Role === 'admin'),
-    organizationAdminIds: [...new Set(assignments.recordset
-      .filter(row => row.Role === 'organization_admin' && row.OrganizationId)
-      .map(row => String(row.OrganizationId)))],
-  }
-}
-
 function requireStoredAuthority(authority: StoredOrganizationAuthority, organizationId?: string): void {
   if (authority.globalAdmin) return
   if (organizationId && authority.organizationAdminIds.includes(organizationId)) return
   throw new OrganizationAdminError('forbidden', 'The actor does not have authority for this organization.', 403)
 }
 
-async function organizationMutation<T>(work: (transaction: StorageExecutor) => Promise<T>): Promise<T> {
+async function organizationMutation<T>(
+  actor: OrganizationAdminActor, action: string, entityType: string, entityId: string,
+  details: Record<string, unknown>,
+  work: (transaction: StorageExecutor) => Promise<T>,
+): Promise<T> {
   const pool = await getPool()
   const transaction = pool.transaction()
   await transaction.begin(isAzureSql ? sql.ISOLATION_LEVEL.SERIALIZABLE : undefined)
   try {
     const result = await work(transaction)
+    const persistedId = result && typeof result === 'object' && 'id' in result ? String(result.id) : entityId
+    await transaction.request()
+      .input('id', sql.NVarChar, randomUUID()).input('actor', sql.NVarChar, actor.objectId)
+      .input('action', sql.NVarChar, action).input('entityType', sql.NVarChar, entityType)
+      .input('entityId', sql.NVarChar, persistedId)
+      .input('details', sql.NVarChar, JSON.stringify({ ...details, tenantId: actor.tenantId, result: 'succeeded' }))
+      .input('correlationId', sql.NVarChar, actor.correlationId)
+      .query(`INSERT INTO ${T('ProcessingEvents')} (Id,Actor,Action,EntityType,EntityId,DetailsJson,Timestamp,CorrelationId)
+        VALUES (@id,@actor,@action,@entityType,@entityId,@details,SYSUTCDATETIME(),@correlationId)`)
     await transaction.commit()
     return result
   } catch (error) {
@@ -96,6 +80,7 @@ async function advanceAuthorizationVersion(executor: StorageExecutor, userId: st
 }
 
 export const organizationRepo = {
+  auditsMutationsAtomically: true,
   async listOrganizations(actor: OrganizationAdminActor): Promise<OrganizationAdminOrganization[]> {
     const pool = await getPool()
     const request = pool.request()
@@ -141,7 +126,7 @@ export const organizationRepo = {
     actor: OrganizationAdminActor,
     request: CreateOrganizationRequest,
   ): Promise<OrganizationAdminOrganization> {
-    return await organizationMutation(async transaction => {
+    return await organizationMutation(actor, 'organization.created', 'Organization', '', { name: request.name }, async transaction => {
       const authority = await readOrganizationAuthority(transaction, actor)
       requireStoredAuthority(authority)
       const organizationId = randomUUID()
@@ -173,7 +158,7 @@ export const organizationRepo = {
     organizationId: string,
     request: CreateDepartmentRequest,
   ): Promise<OrganizationAdminDepartment> {
-    return await organizationMutation(async transaction => {
+    return await organizationMutation(actor, 'department.created', 'Department', organizationId, { organizationId }, async transaction => {
       requireStoredAuthority(await readOrganizationAuthority(transaction, actor), organizationId)
       const organization = await transaction.request().input('organizationId', sql.NVarChar, organizationId)
         .query(`SELECT Id FROM ${lockedTable('Organizations')} WHERE Id = @organizationId AND Status = 'active'`)
@@ -193,7 +178,7 @@ export const organizationRepo = {
     departmentId: string,
     request: UpdateDepartmentRequest,
   ): Promise<OrganizationAdminDepartment> {
-    return await organizationMutation(async transaction => {
+    return await organizationMutation(actor, 'department.updated', 'Department', departmentId, { organizationId, requestedStatus: request.status }, async transaction => {
       requireStoredAuthority(await readOrganizationAuthority(transaction, actor), organizationId)
       const department = await transaction.request().input('organizationId', sql.NVarChar, organizationId)
         .input('departmentId', sql.NVarChar, departmentId)
@@ -243,7 +228,9 @@ export const organizationRepo = {
     organizationId: string,
     request: RegisterOrganizationMembershipRequest,
   ): Promise<OrganizationAdminMembership> {
-    return await organizationMutation(async transaction => {
+    return await organizationMutation(actor, 'organization.membership.updated', 'OrganizationMembership', request.userObjectId, {
+      organizationId, subjectObjectId: request.userObjectId, defaultDepartmentId: request.defaultDepartmentId,
+    }, async transaction => {
       requireStoredAuthority(await readOrganizationAuthority(transaction, actor), organizationId)
       const target = await readTargetUser(transaction, actor, request.userObjectId)
       const organization = await transaction.request().input('organizationId', sql.NVarChar, organizationId)
@@ -341,7 +328,9 @@ export const organizationRepo = {
     organizationId: string,
     request: GrantOrganizationRoleRequest,
   ): Promise<OrganizationAdminRoleAssignment> {
-    return await organizationMutation(async transaction => {
+    return await organizationMutation(actor, 'organization.role.granted', 'RoleAssignment', request.userObjectId, {
+      organizationId, subjectObjectId: request.userObjectId, role: request.role, departmentId: request.departmentId,
+    }, async transaction => {
       const authority = await readOrganizationAuthority(transaction, actor)
       requireStoredAuthority(authority, organizationId)
       if (request.role === 'organization_admin' && !authority.globalAdmin) {
@@ -384,7 +373,7 @@ export const organizationRepo = {
   },
 
   async revokeRole(actor: OrganizationAdminActor, organizationId: string, assignmentId: string): Promise<void> {
-    await organizationMutation(async transaction => {
+    await organizationMutation(actor, 'organization.role.revoked', 'RoleAssignment', assignmentId, { organizationId }, async transaction => {
       const authority = await readOrganizationAuthority(transaction, actor)
       requireStoredAuthority(authority, organizationId)
       const assignment = await transaction.request().input('id', sql.NVarChar, assignmentId)

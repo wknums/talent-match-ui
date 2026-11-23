@@ -13,6 +13,21 @@ namespace TalentMatch.Web.Tests;
 
 public sealed class EntraAccessManagementTests : BunitContext
 {
+    [Fact]
+    public void NavMenu_DerivedAdmin_has_every_destination_without_a_personal_grant()
+    {
+        var handler = new AccessManagementHttpHandler();
+        var now = DateTimeOffset.UtcNow;
+        var context = new AuthorizationContextResponse("member", "tenant", "member", "Synthetic", "Synthetic", null,
+            "admin", 1, [], [new("admin", "Admin", null, null, "system_group")], now, now.AddMinutes(2),
+            "group", 2, new("system_group", now, now.AddMinutes(2)));
+        handler.Enqueue("GET", "/api/auth/me", HttpStatusCode.OK, JsonSerializer.Serialize(context, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        RegisterServices(handler, EntraConfiguration());
+        var cut = Render<NavMenu>();
+        cut.WaitForAssertion(() => cut.FindAll("a[href]").Select(x => x.GetAttribute("href")).Should()
+            .Contain(["", "users", "organizations", "failure-queue", "extraction-instructions", "scoring-prompt-generation", "settings"]));
+        cut.Markup.Should().NotContain("Password");
+    }
     private const string TargetObjectId = "20000000-0000-4000-8000-000000000001";
     private const string OrganizationId = "30000000-0000-4000-8000-000000000001";
     private const string DepartmentId = "40000000-0000-4000-8000-000000000001";
@@ -140,6 +155,11 @@ public sealed class EntraAccessManagementTests : BunitContext
         cut.Markup.Should().Contain("Recruiter");
         await cut.InvokeAsync(() => cut.Find("button[data-action='review-access']").Click());
         cut.Markup.Should().Contain("Review organization access");
+        var summary = cut.Find("[role='dialog']").TextContent;
+        summary.Should().Contain(TargetObjectId);
+        summary.Should().Contain("Contoso Talent");
+        summary.Should().Contain("Recruitment Operations");
+        summary.Should().Contain("Recruiter");
         await cut.InvokeAsync(() => cut.Find("button[data-action='confirm-access']").Click());
 
         cut.WaitForAssertion(() => cut.Find("[role='status']").TextContent.Should().Contain("Access updated"));
@@ -222,6 +242,44 @@ public sealed class EntraAccessManagementTests : BunitContext
         cut.Markup.Should().Contain("Retry");
     }
 
+    [Fact]
+    public async Task Reactivation_RequiresConfirmationAndPreservesDisabledStateOnFailure()
+    {
+        var handler = new AccessManagementHttpHandler();
+        handler.Enqueue("GET", "/api/organizations", HttpStatusCode.OK, OrganizationList());
+        handler.Enqueue("GET", "/api/access-management/users", HttpStatusCode.OK, UserPage());
+        handler.Enqueue("GET", $"/api/access-management/users/{TargetObjectId}", HttpStatusCode.OK,
+            AccessUser(version: 4, isActive: false));
+        handler.Enqueue("PATCH", $"/api/access-management/users/{TargetObjectId}", HttpStatusCode.Forbidden,
+            """{"error":"forbidden","message":"Current authority could not be verified.","correlationId":"synthetic-denial"}""");
+        RegisterServices(handler, EntraConfiguration());
+        var cut = Render<EntraAccessManagement>(parameters => parameters.Add(x => x.GlobalAdmin, true));
+        cut.WaitForElement("button[data-action='inspect-user']");
+        await cut.InvokeAsync(() => cut.Find("button[data-action='inspect-user']").Click());
+        cut.WaitForElement("button[data-action='toggle-identity']");
+        cut.Find("button[data-action='toggle-identity']").TextContent.Should().Contain("Reactivate");
+        await cut.InvokeAsync(() => cut.Find("button[data-action='toggle-identity']").Click());
+        cut.Find("[role='dialog']").TextContent.Should().Contain(TargetObjectId);
+        handler.Requests.Should().NotContain(x => x.Method == "PATCH");
+        await cut.InvokeAsync(() => cut.Find("button[data-action='confirm-identity']").Click());
+        cut.WaitForAssertion(() => cut.Find("[role='alert']").TextContent.Should().Contain("synthetic-denial"));
+        cut.Find("button[data-action='toggle-identity']").TextContent.Should().Contain("Reactivate");
+        var body = JsonDocument.Parse(handler.Requests.Single(x => x.Method == "PATCH").Body).RootElement;
+        body.GetProperty("isActive").GetBoolean().Should().BeTrue();
+        body.GetProperty("expectedVersion").GetInt32().Should().Be(4);
+    }
+
+    [Fact]
+    public void EmptyProfiles_ShowsExplicitEmptyState()
+    {
+        var handler = new AccessManagementHttpHandler();
+        handler.Enqueue("GET", "/api/organizations", HttpStatusCode.OK, "[]");
+        handler.Enqueue("GET", "/api/access-management/users", HttpStatusCode.OK, """{"items":[],"nextCursor":null}""");
+        RegisterServices(handler, EntraConfiguration());
+        var cut = Render<EntraAccessManagement>();
+        cut.WaitForAssertion(() => cut.Markup.Should().Contain("No Entra profiles match"));
+    }
+
     private void RegisterServices(AccessManagementHttpHandler handler, PublicAuthConfiguration configuration)
     {
         var client = new HttpClient(handler) { BaseAddress = new Uri("http://localhost") };
@@ -270,8 +328,12 @@ public sealed class EntraAccessManagementTests : BunitContext
         authorizations = role == "organization_admin"
             ? new[] { new { role, roleLabel = "Organization Admin", organizationId = OrganizationId, departmentId = (string?)null, assignmentSource = "delegated" } }
             : Array.Empty<object>(),
-        tokenIssuedAt = "2026-08-01T10:00:00Z",
-        refreshRequiredAt = "2026-08-01T10:15:00Z",
+        tokenIssuedAt = DateTimeOffset.UtcNow,
+        refreshRequiredAt = DateTimeOffset.UtcNow.AddMinutes(3),
+        administrationMode = "group",
+        authorityVersion = 2,
+        adminEntitlement = role == "admin" ? new { source = "system_group", evaluatedAt = DateTimeOffset.UtcNow,
+            validUntil = DateTimeOffset.UtcNow.AddMinutes(3) } : null,
     });
 
     private static string UserPage(string? user = null) =>
@@ -300,7 +362,8 @@ public sealed class EntraAccessManagementTests : BunitContext
     private static string AccessUser(
         int version = 0,
         string? organizationId = null,
-        bool includeAssignment = false)
+        bool includeAssignment = false,
+        bool isActive = true)
     {
         var organizations = organizationId is null
             ? Array.Empty<object>()
@@ -335,7 +398,7 @@ public sealed class EntraAccessManagementTests : BunitContext
             username = "target@example.com",
             fullName = "Target User",
             email = "target@example.com",
-            isActive = true,
+            isActive,
             authorizationVersion = version,
             organizations,
         });

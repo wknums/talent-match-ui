@@ -7,6 +7,18 @@ namespace TalentMatch.Domain.Tests;
 public sealed class RoleAssignmentTests
 {
     [Theory]
+    [InlineData("organization_admin", null)]
+    [InlineData("business_panel", null)]
+    [InlineData("business_panel", "department-a")]
+    public void ScopedRoles_WithIndependentActiveMemberships_RemainValid(string role, string? departmentId)
+    {
+        var user = CreateUser();
+        AddMemberships(user, "organization-a", "department-a", "organization-a");
+        Validate(CreateDelegatedAssignment(user, role, "organization-a", departmentId))
+            .Should().BeEmpty("group-derived global authority is not a prerequisite for independent scoped roles");
+    }
+
+    [Theory]
     [InlineData("admin", "organization-a", null)]
     [InlineData("organization_admin", null, null)]
     [InlineData("organization_admin", "organization-a", "department-a")]

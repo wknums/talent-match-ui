@@ -6,6 +6,15 @@ import { describe, expect, it } from 'vitest'
 const read = (path: string) => readFileSync(resolve(path), 'utf8')
 
 describe('Stack B dependency security', () => {
+  it('ships the same shared-generation contract and requires runtime identity/settings before upload', () => {
+    const script = read('infra/scripts/package-stack-b.sh')
+    expect(script).toContain('"administrationContract": "shared-authority-v1"')
+    expect(script).toContain('TalentMatch.Infrastructure.dll')
+    const deploy = read('infra/scripts/deploy-stack-b-app.sh')
+    expect(deploy).toContain('validate_runtime_administration_settings')
+    expect(deploy).toContain('shared-authority-v1')
+    expect(script).not.toMatch(/ENTRA_RUNTIME_READER.*wwwroot/)
+  })
   it('pins local and CI builds to a patched stable SDK', () => {
     const global = JSON.parse(read('global.json'))
     expect(global.sdk).toEqual({
@@ -32,7 +41,7 @@ describe('Stack B dependency security', () => {
 
   it('aligns Microsoft .NET 10 package references to the shared patched version', () => {
     expect(read('dotnet/Directory.Build.props'))
-      .toContain('<DotNetPatchVersion>10.0.13</DotNetPatchVersion>')
+      .toContain('<DotNetPatchVersion>10.0.14</DotNetPatchVersion>')
     for (const project of [
       'src/Application/TalentMatch.Application.csproj',
       'src/Infrastructure/TalentMatch.Infrastructure.csproj',

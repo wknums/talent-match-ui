@@ -68,18 +68,25 @@ module "entra" {
   existing_stack_a_client_id               = var.existing_entra_stack_a_client_id
   existing_stack_b_client_id               = var.existing_entra_stack_b_client_id
 
-  api_display_name          = "${var.project_name}-${var.environment}-api"
-  api_identifier_uri        = var.entra_api_identifier_uri
-  api_scope_id              = var.entra_api_scope_id
-  api_scope_value           = var.entra_api_scope
-  app_role_ids              = var.entra_app_role_ids
-  stack_a_display_name      = "${var.project_name}-${var.environment}-stack-a"
-  stack_a_redirect_uris     = var.entra_stack_a_redirect_uris
-  stack_b_display_name      = "${var.project_name}-${var.environment}-stack-b"
-  stack_b_redirect_uris     = var.entra_stack_b_redirect_uris
-  create_role_groups        = var.entra_create_role_groups
-  role_group_names          = var.entra_role_group_names
-  bootstrap_admin_object_id = var.entra_bootstrap_admin_object_id
+  api_display_name                    = "${var.project_name}-${var.environment}-api"
+  api_identifier_uri                  = var.entra_api_identifier_uri
+  api_scope_id                        = var.entra_api_scope_id
+  api_scope_value                     = var.entra_api_scope
+  app_role_ids                        = var.entra_app_role_ids
+  stack_a_display_name                = "${var.project_name}-${var.environment}-stack-a"
+  stack_a_redirect_uris               = var.entra_stack_a_redirect_uris
+  stack_b_display_name                = "${var.project_name}-${var.environment}-stack-b"
+  stack_b_redirect_uris               = var.entra_stack_b_redirect_uris
+  create_role_groups                  = var.entra_create_role_groups
+  role_group_names                    = var.entra_role_group_names
+  bootstrap_admin_object_id           = var.entra_bootstrap_admin_object_id
+  runtime_verification_principal_ids  = local.runtime_identity_principal_ids
+  grant_runtime_reader_consent        = var.entra_grant_runtime_reader_consent
+  system_admin_group_object_id        = var.entra_system_admin_group_object_id
+  administration_stage                = var.entra_administration_stage
+  prior_system_admin_group_object_id  = var.entra_prior_system_admin_group_object_id
+  legacy_system_admin_group_object_id = var.entra_legacy_system_admin_group_object_id
+  group_assignment_licensed           = var.entra_group_assignment_licensed
 
   source_connector_enabled                          = var.source_connector_enabled
   reuse_source_connector                            = var.reuse_source_connector
@@ -114,15 +121,19 @@ module "sql" {
   existing_database_name  = var.existing_sql_database_name
   existing_resource_group = var.existing_sql_rg
 
-  name                = "sql-${var.project_name}-${var.environment}"
-  database_name       = "sqldb-${var.project_name}-${var.environment}"
-  location            = azurerm_resource_group.main.location
-  resource_group_name = azurerm_resource_group.main.name
-  admin_login         = var.sql_admin_login
-  admin_password      = var.sql_admin_password
-  aad_admin_login     = var.sql_aad_admin_login
-  aad_admin_object_id = var.sql_aad_admin_object_id
-  allowed_ips         = var.allowed_ips
+  name                         = "sql-${var.project_name}-${var.environment}"
+  database_name                = "sqldb-${var.project_name}-${var.environment}"
+  location                     = azurerm_resource_group.main.location
+  resource_group_name          = azurerm_resource_group.main.name
+  admin_login                  = var.sql_admin_login
+  admin_password               = var.sql_admin_password
+  aad_admin_login              = var.sql_aad_admin_login
+  aad_admin_object_id          = var.sql_aad_admin_object_id
+  system_admin_group_object_id = var.entra_system_admin_group_object_id
+  administration_stage         = var.entra_administration_stage
+  prior_admin_object_id        = var.entra_prior_sql_admin_object_id
+  prior_admin_login            = var.entra_prior_sql_admin_login
+  allowed_ips                  = var.allowed_ips
 
   tags = local.tags
 }

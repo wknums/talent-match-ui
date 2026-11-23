@@ -19,6 +19,11 @@ import type {
   NavigationAuditRequest,
   PutOrganizationAccessRequest,
   UpdateEntraAccessUserRequest,
+  SystemAdministrationConfiguration,
+  AdministrationTransition,
+  VerificationReceipt,
+  ManagedGrantProvenance,
+  AutomaticAdministrationContextRequest,
 } from '../../src/types/index.js'
 import type { uploadRepo } from './repos/upload-repo.js'
 
@@ -30,6 +35,65 @@ export type {
   NavigationAuditRequest,
   PutOrganizationAccessRequest,
   UpdateEntraAccessUserRequest,
+  SystemAdministrationConfiguration,
+  AdministrationTransition,
+  VerificationReceipt,
+  ManagedGrantProvenance,
+  AutomaticAdministrationContextRequest,
+}
+
+export interface AdministrationTarget {
+  environmentKey: string
+  tenantId: string
+  sqlTargetKey: string
+}
+
+export interface AdministrationLease {
+  transitionId: string
+  owner: string
+  fencingToken: number
+}
+
+export interface AdministrationSupersession {
+  kind: 'explicit_rollback'
+  lease: AdministrationLease
+  expectedFingerprint: string
+  expectedCandidateVersion: number
+  /** Previous target fence recorded before acquiring the current Blob lease. */
+  abandonedFencingToken: number
+}
+
+export interface AdministrationRepository {
+  getCommitted(target: AdministrationTarget): Promise<SystemAdministrationConfiguration | undefined>
+  getTransition(id: string): Promise<AdministrationTransition | undefined>
+  stage(candidate: AdministrationTransition, now?: () => Date, supersession?: AdministrationSupersession): Promise<AdministrationTransition>
+  checkpoint(lease: AdministrationLease, phase: AdministrationTransition['phase'],
+    operations: AdministrationTransition['externalOperations'], now?: () => Date): Promise<void>
+  recordReceipt(lease: AdministrationLease, receipt: VerificationReceipt, now?: () => Date): Promise<void>
+  recordProvenance(lease: AdministrationLease, grant: ManagedGrantProvenance, now?: () => Date): Promise<void>
+  tryCommit(request: AdministrationCommitRequest, now?: () => Date): Promise<SystemAdministrationConfiguration>
+}
+
+export interface AdministrationCommitRequest {
+  lease: AdministrationLease
+  memberObjectId: string
+  requiredRuntimes: Readonly<Record<string, string>>
+  capabilityInventoryVersion: string
+  proof: {
+    mode: 'group'
+    evidence: import('../../src/types/index.js').DirectoryAdministrationEvidence
+  } | {
+    mode: 'individual'
+    tenantId: string
+    objectId: string
+    accountEnabled: boolean
+    userType: string
+    collectionStartedAt: string
+    expiresAt: string
+    directAdminRoleBinding: boolean
+    adminClaim: boolean
+    bootstrapAssignmentId: string
+  }
 }
 
 export interface EntraAccessSearchOptions {
@@ -74,6 +138,7 @@ export interface StorageProvider {
   extractionInstructions: typeof extractionInstructionRepo
   jobSpecExtractions: typeof jobSpecExtractionRepo
   uploads: typeof uploadRepo
+  administration: AdministrationRepository
 }
 
 export interface CreateStoredUploadSession {

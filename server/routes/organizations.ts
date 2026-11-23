@@ -24,6 +24,14 @@ function actorFromRequest(req: AuthenticatedRequest, res: Response): Organizatio
       .filter(item => item.role === 'organization_admin' && item.organizationId)
       .map(item => item.organizationId!))],
     correlationId,
+    administrationProof: context.globalRole === 'admin' && context.adminEntitlement
+      && context.authorityVersion !== undefined && context.administrationMode ? {
+        environmentKey: process.env.ENTRA_ADMIN_ENVIRONMENT_KEY ?? '',
+        sqlTargetKey: process.env.ENTRA_ADMIN_SQL_TARGET_KEY ?? '',
+        authorityVersion: context.authorityVersion, authorizationVersion: context.authorizationVersion,
+        mode: context.administrationMode, source: context.adminEntitlement.source,
+        validUntil: context.adminEntitlement.validUntil,
+      } : undefined,
   }
 }
 

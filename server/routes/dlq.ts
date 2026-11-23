@@ -2,9 +2,11 @@ import { Router } from 'express'
 import { applicationRepo, dlqRepo } from '../storage/repos/index.js'
 import { auditService } from '../services/audit.js'
 import type { AuthenticatedRequest } from '../middleware/auth.js'
+import { requireRole } from '../middleware/rbac.js'
 
 export function createDLQRouter() {
   const router = Router()
+  router.use(requireRole('admin'))
 
   const retryItem = async (itemId: string) => {
     const item = await dlqRepo.getById(itemId)

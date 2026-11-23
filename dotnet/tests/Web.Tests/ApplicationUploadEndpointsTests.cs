@@ -13,6 +13,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Moq;
 using TalentMatch.Application.Applications.Commands;
+using TalentMatch.Application.Common.Interfaces;
 using TalentMatch.Domain.Interfaces;
 using TalentMatch.Web.Server.Endpoints;
 
@@ -106,6 +107,12 @@ public sealed class ApplicationUploadEndpointsTests
         builder.Services.AddSingleton(sender.Object);
         builder.Services.AddSingleton(Mock.Of<IApplicationRepository>());
         builder.Services.AddSingleton(Mock.Of<IJobRepository>());
+        // The real endpoint filter resolves its dependencies before taking its
+        // existing simple-mode branch; retain the production filter in this fixture.
+        builder.Services.AddSingleton(Mock.Of<ICurrentUserService>());
+        builder.Services.AddSingleton(Mock.Of<IOrganizationRepository>());
+        builder.Services.AddSingleton(Mock.Of<IScoringPromptRepository>());
+        builder.Services.AddSingleton(Mock.Of<IPromptTestRunRepository>());
         var app = builder.Build();
         app.UseAuthentication();
         app.UseAuthorization();

@@ -1,7 +1,54 @@
+variable "system_admin_group_object_id" {
+  type    = string
+  default = ""
+  validation {
+    condition     = var.system_admin_group_object_id == "" || can(regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", var.system_admin_group_object_id))
+    error_message = "A populated administration group must be an immutable object UUID."
+  }
+}
+
+variable "prior_system_admin_group_object_id" {
+  type    = string
+  default = ""
+}
+
+# Exact ID of an existing legacy [0] state address, obtained from Terraform
+# state by the fenced wrapper. Never create that legacy address by inference.
+variable "legacy_system_admin_group_object_id" {
+  type    = string
+  default = ""
+}
+
+variable "administration_stage" {
+  type    = string
+  default = "prepare"
+  validation {
+    condition     = contains(["prepare", "sql_switched", "authority_committed", "retire"], var.administration_stage)
+    error_message = "Use an explicit administration transition stage."
+  }
+}
+
+variable "group_assignment_licensed" {
+  type    = bool
+  default = false
+}
+
 variable "enabled" {
   description = "Whether product Entra authentication is enabled"
   type        = bool
   default     = true
+}
+
+variable "runtime_verification_principal_ids" {
+  description = "Selected product runtime managed identity object IDs only; never SPA users or source connector principals"
+  type        = map(string)
+  default     = {}
+}
+
+variable "grant_runtime_reader_consent" {
+  description = "Separately approved live consent opt-in; false only declares/preflights requirements without grants"
+  type        = bool
+  default     = false
 }
 
 variable "enable_stack_a" {

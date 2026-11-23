@@ -289,6 +289,7 @@ function App() {
       />
 
       <CreateJobDialog
+        authMode={authMode}
         open={createJobDialogOpen}
         onClose={handleCloseCreateJobDialog}
         onSuccess={handleCreateJobSuccess}

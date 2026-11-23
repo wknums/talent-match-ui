@@ -57,7 +57,7 @@ public static class ExtractionInstructionEndpoints
             }
         });
 
-        group.MapPost("/{versionId}/validate", async (string versionId, ExtractDocumentRequest request, ISender mediator, HttpContext httpContext) =>
+        group.MapPost("/{versionId}/validate", async (string versionId, ExtractDocumentRequest request, ISender mediator, HttpContext httpContext, ILoggerFactory loggerFactory) =>
         {
             try
             {
@@ -78,13 +78,19 @@ public static class ExtractionInstructionEndpoints
             {
                 return AuthorizationErrorResults.Create(httpContext, AuthorizationErrorCodes.NotFound);
             }
-            catch (InvalidOperationException)
+            catch (InvalidOperationException ex)
             {
+                var correlationId = AuthorizationErrorResults.EnsureCorrelationId(httpContext);
+                loggerFactory.CreateLogger("JobExtraction").LogError(
+                    ex,
+                    "Extraction instruction validation failed for {InstructionVersionId}. CorrelationId: {CorrelationId}",
+                    versionId,
+                    correlationId);
                 return Results.Json(new
                 {
                     error = "validation_failed",
                     message = "AWReason validation request failed.",
-                    correlationId = AuthorizationErrorResults.EnsureCorrelationId(httpContext),
+                    correlationId,
                 }, statusCode: StatusCodes.Status502BadGateway);
             }
         });

@@ -165,17 +165,23 @@ describe('Entra access-token validation', () => {
     await expectTokenError(await issueToken({ roles: ['Global Administrator'] }), 'role_conflict')
   })
 
-  it('normalizes direct group IDs and rejects group overage without Graph fallback', async () => {
+  it('normalizes group hints and overage without granting authority or dereferencing claim URLs', async () => {
     const claims = await validator.validate(await issueToken({ groups: [groupId] }))
     expect(claims.groups).toEqual([groupId])
 
-    await expectTokenError(
-      await issueToken({
+    const overage = await validator.validate(await issueToken({
         groups: undefined,
         _claim_names: { groups: 'src1' },
-        _claim_sources: { src1: { endpoint: 'https://graph.microsoft.com' } },
-      }),
-      'scope_unmapped',
-    )
+        _claim_sources: { src1: { endpoint: 'https://untrusted.invalid/collect' } },
+      }))
+    expect(overage).toMatchObject({ groups: [], groupsOverage: true })
+    expect(overage).not.toHaveProperty('globalRole')
+    const hasgroups = await validator.validate(await issueToken({ groups: undefined, hasgroups: true }))
+    expect(hasgroups).toMatchObject({ groups: [], groupsOverage: true })
+  })
+
+  it('rejects future-issued and app-only claims even with a spoofed delegated scope', async () => {
+    await expectTokenError(await issueToken({ iat: nowSeconds + 120, nbf: nowSeconds - 60 }), 'invalid_token')
+    await expectTokenError(await issueToken({ idtyp: 'app' }), 'invalid_token')
   })
 })

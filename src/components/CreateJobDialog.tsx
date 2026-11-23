@@ -14,7 +14,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Card, CardContent } from '@/components/ui/card'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Plus, X, UploadSimple, File, Sparkle, WarningCircle } from '@phosphor-icons/react'
-import { api } from '@/lib/api'
+import { api, TalentMatchApiError } from '@/lib/api'
 import { toast } from 'sonner'
 import type {
   RubricCategory,
@@ -25,6 +25,7 @@ import type {
   RubricSource,
   RubricEnvelope,
   ExtractionValidationFinding,
+  OrganizationAdminOrganization,
 } from '@/types'
 import { RubricEditor } from '@/components/RubricEditor'
 
@@ -33,6 +34,7 @@ interface CreateJobDialogProps {
   onClose: () => void
   onSuccess?: () => void
   editingJob?: Job | null
+  authMode?: 'entra' | 'simple'
 }
 
 import type { Job } from '@/types'
@@ -41,11 +43,44 @@ export function requiresLegacyConversionConfirmation(editingJob: Job | null | un
   return Boolean(editingJob && !editingJob.currentVersion.rubricEnvelope && rubricEnvelope)
 }
 
-export function CreateJobDialog({ open, onClose, onSuccess, editingJob }: CreateJobDialogProps) {
+export function CreateJobDialog({ open, onClose, onSuccess, editingJob, authMode = 'simple' }: CreateJobDialogProps) {
   const [title, setTitle] = useState('')
   const [jobCode, setJobCode] = useState('')
   const [department, setDepartment] = useState('')
   const [organization, setOrganization] = useState('')
+  const [scopeOrganizations, setScopeOrganizations] = useState<OrganizationAdminOrganization[]>([])
+  const [organizationId, setOrganizationId] = useState('')
+  const [departmentId, setDepartmentId] = useState('')
+  const [scopeError, setScopeError] = useState<string | null>(null)
+  const [loadingScopes, setLoadingScopes] = useState(false)
+  useEffect(() => {
+    if (!open || authMode !== 'entra') return
+    let cancelled = false
+    setLoadingScopes(true)
+    setScopeError(null)
+    setScopeOrganizations([])
+    api.getJobScopeOrganizations().then(items => {
+      if (cancelled) return
+      const active = items.filter(item => item.status === 'active')
+      setScopeOrganizations(active)
+      const selected = editingJob ? active.find(item => item.id === editingJob.organizationId) : active[0]
+      const selectedDepartment = editingJob
+        ? selected?.departments.find(item => item.id === editingJob.departmentId && item.status === 'active')
+        : selected?.departments.find(item => item.status === 'active')
+      setOrganizationId(selected?.id ?? '')
+      setDepartmentId(selectedDepartment?.id ?? '')
+      setOrganization(selected?.name ?? '')
+      setDepartment(selectedDepartment?.name ?? '')
+      if (!selected || !selectedDepartment) setScopeError('No authorized active job scope is available.')
+    }).catch(error => {
+      if (cancelled) return
+      setScopeError(`${error instanceof Error ? error.message : 'Job scopes could not be loaded.'}${
+        error instanceof TalentMatchApiError && error.correlationId ? ` Correlation ID: ${error.correlationId}` : ''}`)
+      setOrganizationId('')
+      setDepartmentId('')
+    }).finally(() => { if (!cancelled) setLoadingScopes(false) })
+    return () => { cancelled = true }
+  }, [open, authMode, editingJob])
   const [postingDate, setPostingDate] = useState(new Date().toISOString().split('T')[0])
   const [rubricCategories, setRubricCategories] = useState<RubricCategory[]>([
     { id: '1', name: '', description: '', weight: 0 },
@@ -103,6 +138,11 @@ export function CreateJobDialog({ open, onClose, onSuccess, editingJob }: Create
   }, [editingJob])
 
   const hasPendingLegacyConversionPreview = requiresLegacyConversionConfirmation(editingJob, rubricEnvelope)
+  const displayedCategories: RubricCategory[] = rubricEnvelope
+    ? rubricEnvelope.categories.map(category => ({
+      id: category.id, name: category.name, description: category.description || '', weight: category.weight,
+    }))
+    : rubricCategories
 
   const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
@@ -146,32 +186,6 @@ export function CreateJobDialog({ open, onClose, onSuccess, editingJob }: Create
 
       if (extracted.rubric?.schemaVersion === 'rubric-v2') {
         setRubricEnvelope(extracted.rubric)
-        setRubricCategories(
-          extracted.rubric.categories.map((category: any) => ({
-            id: category.id,
-            name: category.name || '',
-            description: category.description || '',
-            weight: category.weight || 0,
-          })),
-        )
-        setMustHaves(
-          extracted.rubric.items
-            .filter((item: any) => item.requirementType === 'must_have' || item.requirementType === 'experience')
-            .map((item: any, i: number) => ({
-              id: item.id || String(i + 1),
-              criterion: item.text || '',
-              description: item.sourceText || '',
-            })),
-        )
-        setDesiredCriteria(
-          extracted.rubric.items
-            .filter((item: any) => item.requirementType === 'desired')
-            .map((item: any, i: number) => ({
-              id: item.id || String(i + 1),
-              qualification: item.text || '',
-              description: item.sourceText || '',
-            })),
-        )
         setRubricSource('extracted')
         setRubricApprovalStatus('draft')
       } else if (extracted.mustHaves && Array.isArray(extracted.mustHaves)) {
@@ -299,14 +313,6 @@ export function CreateJobDialog({ open, onClose, onSuccess, editingJob }: Create
 
       if (extracted.schemaVersion === 'rubric-v2') {
         setRubricEnvelope(extracted)
-        setRubricCategories(
-          extracted.categories.map((category: any) => ({
-            id: category.id,
-            name: category.name || '',
-            description: category.description || '',
-            weight: category.weight || 0,
-          })),
-        )
         setRubricSource('extracted')
         setRubricApprovalStatus('draft')
         toast.success('Rubric extracted from document successfully')
@@ -337,23 +343,44 @@ export function CreateJobDialog({ open, onClose, onSuccess, editingJob }: Create
   }
 
   const addRubricCategory = () => {
-    setRubricEnvelope(null)
-    setRubricCategories([
-      ...rubricCategories,
-      { id: Date.now().toString(), name: '', description: '', weight: 0 },
-    ])
+    const category = { id: Date.now().toString(), name: '', description: '', weight: 0 }
+    if (rubricEnvelope) {
+      setRubricEnvelope({
+        ...rubricEnvelope,
+        categories: [...rubricEnvelope.categories, { ...category, order: rubricEnvelope.categories.length }],
+      })
+    } else {
+      setRubricCategories([...rubricCategories, category])
+    }
   }
 
   const removeRubricCategory = (id: string) => {
-    setRubricEnvelope(null)
-    setRubricCategories(rubricCategories.filter((c) => c.id !== id))
+    if (rubricEnvelope) {
+      if (rubricEnvelope.items.some(item => item.categoryId === id)) {
+        toast.error('Move or remove the rubric items in this category before deleting it.')
+        return
+      }
+      setRubricEnvelope({
+        ...rubricEnvelope,
+        categories: rubricEnvelope.categories.filter(category => category.id !== id),
+      })
+    } else {
+      setRubricCategories(rubricCategories.filter((c) => c.id !== id))
+    }
   }
 
   const updateRubricCategory = (id: string, field: keyof RubricCategory, value: string | number) => {
-    setRubricEnvelope(null)
-    setRubricCategories(
-      rubricCategories.map((c) => (c.id === id ? { ...c, [field]: value } : c))
-    )
+    if (rubricEnvelope) {
+      setRubricEnvelope({
+        ...rubricEnvelope,
+        categories: rubricEnvelope.categories.map(category =>
+          category.id === id ? { ...category, [field]: value } : category),
+      })
+    } else {
+      setRubricCategories(
+        rubricCategories.map((c) => (c.id === id ? { ...c, [field]: value } : c))
+      )
+    }
   }
 
   const addMustHave = () => {
@@ -396,10 +423,28 @@ export function CreateJobDialog({ open, onClose, onSuccess, editingJob }: Create
       toast.error('Please fill in job title, job code, department, and organization')
       return
     }
+    if (authMode === 'entra' && (loadingScopes || scopeError || !organizationId || !departmentId)) {
+      toast.error(scopeError || 'Select an authorized organization and department.')
+      return
+    }
+    const selectedOrganization = scopeOrganizations.find(item => item.id === organizationId)
+    const selectedDepartment = selectedOrganization?.departments.find(item => item.id === departmentId && item.status === 'active')
+    if (authMode === 'entra' && (!selectedOrganization || !selectedDepartment)) {
+      toast.error('Select an authorized active organization and department.')
+      return
+    }
+    const normalizedScope = authMode === 'entra' ? {
+      organizationId, departmentId, organization: selectedOrganization!.name, department: selectedDepartment!.name,
+    } : {}
 
-    const validCategories = rubricCategories.filter((c) => c.name && c.weight > 0)
+    const validCategories = displayedCategories.filter((c) => c.name && c.weight > 0)
     if (validCategories.length === 0) {
       toast.error('Please add at least one rubric category')
+      return
+    }
+
+    if (rubricEnvelope?.categories.some(category => !category.name.trim())) {
+      toast.error('Each itemized rubric category needs a name')
       return
     }
 
@@ -409,6 +454,17 @@ export function CreateJobDialog({ open, onClose, onSuccess, editingJob }: Create
       return
     }
 
+    const submittedMustHaves = rubricEnvelope
+      ? rubricEnvelope.items
+        .filter(item => item.requirementType === 'must_have' || item.requirementType === 'experience')
+        .map(item => ({ id: item.id, criterion: item.text, description: item.text }))
+      : mustHaves.filter(item => item.criterion)
+    const submittedDesiredCriteria = rubricEnvelope
+      ? rubricEnvelope.items
+        .filter(item => item.requirementType === 'desired')
+        .map(item => ({ id: item.id, qualification: item.text, description: item.text }))
+      : desiredCriteria.filter(item => item.qualification)
+
     setSubmitting(true)
     try {
       if (editingJob) {
@@ -417,10 +473,11 @@ export function CreateJobDialog({ open, onClose, onSuccess, editingJob }: Create
           jobCode,
           department,
           organization,
+          ...normalizedScope,
           postingDate,
           rubric: rubricEnvelope || validCategories,
-          mustHaves: mustHaves.filter((m) => m.criterion),
-          desiredCriteria: desiredCriteria.filter((d) => d.qualification),
+          mustHaves: submittedMustHaves,
+          desiredCriteria: submittedDesiredCriteria,
           jobDescription: jobDescription || undefined,
           runsPerApplication: parseInt(runsPerApplication),
           aggregationStrategy,
@@ -442,10 +499,11 @@ export function CreateJobDialog({ open, onClose, onSuccess, editingJob }: Create
           jobCode,
           department,
           organization,
+          ...normalizedScope,
           postingDate,
           rubric: rubricEnvelope || validCategories,
-          mustHaves: mustHaves.filter((m) => m.criterion),
-          desiredCriteria: desiredCriteria.filter((d) => d.qualification),
+          mustHaves: submittedMustHaves,
+          desiredCriteria: submittedDesiredCriteria,
           jobDescription: jobDescription || undefined,
           runsPerApplication: parseInt(runsPerApplication),
           aggregationStrategy,
@@ -463,8 +521,9 @@ export function CreateJobDialog({ open, onClose, onSuccess, editingJob }: Create
       onSuccess?.()
       onClose()
       resetForm()
-    } catch {
-      toast.error(editingJob ? 'Failed to update job' : 'Failed to create job')
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : editingJob ? 'Failed to update job' : 'Failed to create job'
+      toast.error(`${detail}${error instanceof TalentMatchApiError && error.correlationId ? ` Correlation ID: ${error.correlationId}` : ''}`)
     } finally {
       setSubmitting(false)
     }
@@ -690,21 +749,42 @@ export function CreateJobDialog({ open, onClose, onSuccess, editingJob }: Create
               </div>
               <div className="space-y-2">
                 <Label htmlFor="department">Department</Label>
-                <Input
+                {authMode === 'entra' ? <select id="department" value={departmentId} disabled={loadingScopes}
+                  onChange={event => {
+                    setDepartmentId(event.target.value)
+                    setDepartment(scopeOrganizations.find(item => item.id === organizationId)
+                      ?.departments.find(item => item.id === event.target.value)?.name ?? '')
+                  }}>
+                  <option value="">Select department</option>
+                  {scopeOrganizations.find(item => item.id === organizationId)?.departments
+                    .filter(item => item.status === 'active').map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+                </select> : <Input
                   id="department"
                   value={department}
                   onChange={(e) => setDepartment(e.target.value)}
                   placeholder="e.g., Engineering"
-                />
+                />}
               </div>
               <div className="space-y-2">
                 <Label htmlFor="organization">Organization</Label>
-                <Input
+                {authMode === 'entra' ? <select id="organization" value={organizationId} disabled={loadingScopes}
+                  onChange={event => {
+                    const selected = scopeOrganizations.find(item => item.id === event.target.value)
+                    const selectedDepartment = selected?.departments.find(item => item.status === 'active')
+                    setOrganizationId(selected?.id ?? '')
+                    setOrganization(selected?.name ?? '')
+                    setDepartmentId(selectedDepartment?.id ?? '')
+                    setDepartment(selectedDepartment?.name ?? '')
+                  }}>
+                  <option value="">Select organization</option>
+                  {scopeOrganizations.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+                </select> : <Input
                   id="organization"
                   value={organization}
                   onChange={(e) => setOrganization(e.target.value)}
                   placeholder="e.g., TechCorp Solutions"
-                />
+                />}
+                {scopeError && <p role="alert">{scopeError}</p>}
               </div>
               <div className="space-y-2 col-span-2">
                 <Label htmlFor="postingDate">Posting Date</Label>
@@ -813,21 +893,7 @@ export function CreateJobDialog({ open, onClose, onSuccess, editingJob }: Create
                     <RubricEditor
                       rubric={rubricEnvelope}
                       editable
-                      onChange={(next) => {
-                        setRubricEnvelope(next)
-                        setRubricCategories(next.categories.map(category => ({
-                          id: category.id,
-                          name: category.name,
-                          description: category.description || '',
-                          weight: category.weight,
-                        })))
-                        setMustHaves(next.items
-                          .filter(item => item.requirementType === 'must_have' || item.requirementType === 'experience')
-                          .map((item) => ({ id: item.id, criterion: item.text, description: item.sourceText || '' })))
-                        setDesiredCriteria(next.items
-                          .filter(item => item.requirementType === 'desired')
-                          .map((item) => ({ id: item.id, qualification: item.text, description: item.sourceText || '' })))
-                      }}
+                      onChange={setRubricEnvelope}
                     />
                   </CardContent>
                 </Card>
@@ -874,7 +940,12 @@ export function CreateJobDialog({ open, onClose, onSuccess, editingJob }: Create
                   </Button>
                 </div>
               </div>
-              {rubricCategories.map((category) => (
+              {rubricEnvelope && (
+                <p className="text-sm text-muted-foreground">
+                  Edit category requirements in the itemized rubric above.
+                </p>
+              )}
+              {displayedCategories.map((category) => (
                 <Card key={category.id}>
                   <CardContent className="p-4">
                     <div className="space-y-3">
@@ -904,97 +975,104 @@ export function CreateJobDialog({ open, onClose, onSuccess, editingJob }: Create
                           variant="ghost"
                           size="sm"
                           onClick={() => removeRubricCategory(category.id)}
-                          disabled={rubricCategories.length === 1}
+                          disabled={displayedCategories.length === 1}
+                          aria-label={`Remove ${category.name || 'category'}`}
                           className="mt-7"
                         >
                           <X size={16} />
                         </Button>
                       </div>
-                      <div className="space-y-2">
-                        <Label>Description</Label>
-                        <Textarea
-                          value={category.description}
-                          onChange={(e) => updateRubricCategory(category.id, 'description', e.target.value)}
-                          placeholder="What to evaluate in this category"
-                          rows={2}
-                        />
-                      </div>
+                      {!rubricEnvelope && (
+                        <div className="space-y-2">
+                          <Label>Description</Label>
+                          <Textarea
+                            value={category.description || ''}
+                            onChange={(e) => updateRubricCategory(category.id, 'description', e.target.value)}
+                            placeholder="What to evaluate in this category"
+                            rows={2}
+                          />
+                        </div>
+                      )}
                     </div>
                   </CardContent>
                 </Card>
               ))}
             </div>
 
-            <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <Label>Must-Have Requirements</Label>
-                <Button type="button" variant="outline" size="sm" onClick={addMustHave}>
-                  <Plus size={16} />
-                  Add Requirement
-                </Button>
-              </div>
-              {mustHaves.map((mustHave) => (
-                <Card key={mustHave.id}>
-                  <CardContent className="p-4">
-                    <div className="flex gap-2">
-                      <div className="flex-1 space-y-2">
-                        <Label>Criterion</Label>
-                        <Input
-                          value={mustHave.criterion}
-                          onChange={(e) => updateMustHave(mustHave.id, 'criterion', e.target.value)}
-                          placeholder="e.g., Bachelor's degree in Computer Science"
-                        />
-                      </div>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => removeMustHave(mustHave.id)}
-                        disabled={mustHaves.length === 1}
-                        className="mt-7"
-                      >
-                        <X size={16} />
-                      </Button>
-                    </div>
-                  </CardContent>
-                </Card>
-              ))}
-            </div>
+            {!rubricEnvelope && (
+              <>
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <Label>Must-Have Requirements</Label>
+                    <Button type="button" variant="outline" size="sm" onClick={addMustHave}>
+                      <Plus size={16} />
+                      Add Requirement
+                    </Button>
+                  </div>
+                  {mustHaves.map((mustHave) => (
+                    <Card key={mustHave.id}>
+                      <CardContent className="p-4">
+                        <div className="flex gap-2">
+                          <div className="flex-1 space-y-2">
+                            <Label>Criterion</Label>
+                            <Input
+                              value={mustHave.criterion}
+                              onChange={(e) => updateMustHave(mustHave.id, 'criterion', e.target.value)}
+                              placeholder="e.g., Bachelor's degree in Computer Science"
+                            />
+                          </div>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => removeMustHave(mustHave.id)}
+                            disabled={mustHaves.length === 1}
+                            className="mt-7"
+                          >
+                            <X size={16} />
+                          </Button>
+                        </div>
+                      </CardContent>
+                    </Card>
+                  ))}
+                </div>
 
-            <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <Label>Desired Criteria</Label>
-                <Button type="button" variant="outline" size="sm" onClick={addDesiredCriterion}>
-                  <Plus size={16} />
-                  Add Criterion
-                </Button>
-              </div>
-              {desiredCriteria.map((criterion) => (
-                <Card key={criterion.id}>
-                  <CardContent className="p-4">
-                    <div className="flex gap-2">
-                      <div className="flex-1 space-y-2">
-                        <Label>Qualification</Label>
-                        <Input
-                          value={criterion.qualification}
-                          onChange={(e) => updateDesiredCriterion(criterion.id, 'qualification', e.target.value)}
-                          placeholder="e.g., Experience with cloud platforms"
-                        />
-                      </div>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => removeDesiredCriterion(criterion.id)}
-                        className="mt-7"
-                      >
-                        <X size={16} />
-                      </Button>
-                    </div>
-                  </CardContent>
-                </Card>
-              ))}
-            </div>
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <Label>Desired Criteria</Label>
+                    <Button type="button" variant="outline" size="sm" onClick={addDesiredCriterion}>
+                      <Plus size={16} />
+                      Add Criterion
+                    </Button>
+                  </div>
+                  {desiredCriteria.map((criterion) => (
+                    <Card key={criterion.id}>
+                      <CardContent className="p-4">
+                        <div className="flex gap-2">
+                          <div className="flex-1 space-y-2">
+                            <Label>Qualification</Label>
+                            <Input
+                              value={criterion.qualification}
+                              onChange={(e) => updateDesiredCriterion(criterion.id, 'qualification', e.target.value)}
+                              placeholder="e.g., Experience with cloud platforms"
+                            />
+                          </div>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => removeDesiredCriterion(criterion.id)}
+                            className="mt-7"
+                          >
+                            <X size={16} />
+                          </Button>
+                        </div>
+                      </CardContent>
+                    </Card>
+                  ))}
+                </div>
+              </>
+            )}
 
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">

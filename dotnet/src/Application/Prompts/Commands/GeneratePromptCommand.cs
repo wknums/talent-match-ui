@@ -2,6 +2,7 @@ using System.Text.Json;
 using MediatR;
 using TalentMatch.Application.Common.Interfaces;
 using TalentMatch.Application.Rubrics.Models;
+using TalentMatch.Application.Rubrics.Services;
 using TalentMatch.Domain.Entities;
 using TalentMatch.Domain.Interfaces;
 
@@ -79,13 +80,22 @@ public class GeneratePromptCommandHandler : IRequestHandler<GeneratePromptComman
         if (config == null)
             throw new InvalidOperationException("Job must have a rubric to generate a prompt");
 
-        var rubricCategories = ReadRubricCategories(config.RubricJson);
+        var rubricCategories = ReadRubricCategories(config.RubricJson, out var rubricEnvelope);
 
         if (rubricCategories.Count == 0)
             throw new InvalidOperationException("Job must have an approved rubric to generate a prompt");
 
         var mustHaves = new List<MustHaveDto>();
-        if (!string.IsNullOrEmpty(config.MustHavesJson))
+        if (rubricEnvelope is not null)
+        {
+            // Item text is editable; source text and legacy projections are extraction snapshots.
+            mustHaves = rubricEnvelope.Items
+                .Where(item => item.RequirementType is RubricRequirementTypes.MustHave or RubricRequirementTypes.Experience)
+                .OrderBy(item => item.Order)
+                .Select(item => new MustHaveDto { Criterion = item.Text, Description = item.Text })
+                .ToList();
+        }
+        else if (!string.IsNullOrEmpty(config.MustHavesJson))
         {
             var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
             using var doc = JsonDocument.Parse(config.MustHavesJson);
@@ -107,7 +117,13 @@ public class GeneratePromptCommandHandler : IRequestHandler<GeneratePromptComman
             }
         }
 
-        var desiredCriteria = JsonSerializer.Deserialize<List<DesiredCriteriaDto>>(config.DesiredCriteriaJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
+        var desiredCriteria = rubricEnvelope is not null
+            ? rubricEnvelope.Items
+                .Where(item => item.RequirementType == RubricRequirementTypes.Desired)
+                .OrderBy(item => item.Order)
+                .Select(item => new DesiredCriteriaDto { Qualification = item.Text, Description = item.Text })
+                .ToList()
+            : JsonSerializer.Deserialize<List<DesiredCriteriaDto>>(config.DesiredCriteriaJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
 
         var targetScoringJson = BuildTargetScoringJsonTemplate(rubricCategories, mustHaves, desiredCriteria);
 
@@ -344,7 +360,7 @@ public class GeneratePromptCommandHandler : IRequestHandler<GeneratePromptComman
 
         try
         {
-            return ReadRubricCategories(rubricJson).Count > 0;
+            return ReadRubricCategories(rubricJson, out _).Count > 0;
         }
         catch
         {
@@ -352,26 +368,38 @@ public class GeneratePromptCommandHandler : IRequestHandler<GeneratePromptComman
         }
     }
 
-    private static List<RubricCategoryDto> ReadRubricCategories(string? rubricJson)
+    private static List<RubricCategoryDto> ReadRubricCategories(
+        string? rubricJson,
+        out RubricEnvelopeModel? envelope)
     {
+        envelope = null;
         if (string.IsNullOrWhiteSpace(rubricJson))
             return [];
 
         var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
 
-        try
+        using var doc = JsonDocument.Parse(rubricJson);
+        if (doc.RootElement.ValueKind == JsonValueKind.Object
+            && TryGetPropertyIgnoreCase(doc.RootElement, "categories", out var categoriesElement)
+            && (!TryGetPropertyIgnoreCase(doc.RootElement, "schemaVersion", out var schemaVersion)
+                || string.Equals(schemaVersion.GetString(), RubricSchemaVersions.RubricV2, StringComparison.OrdinalIgnoreCase)))
         {
-            using var doc = JsonDocument.Parse(rubricJson);
-            if (doc.RootElement.ValueKind == JsonValueKind.Object
-                && TryGetPropertyIgnoreCase(doc.RootElement, "categories", out var categoriesElement)
-                && (!TryGetPropertyIgnoreCase(doc.RootElement, "schemaVersion", out var schemaVersion)
-                    || string.Equals(schemaVersion.GetString(), RubricSchemaVersions.RubricV2, StringComparison.OrdinalIgnoreCase)))
+            if (schemaVersion.ValueKind == JsonValueKind.String)
             {
-                return JsonSerializer.Deserialize<List<RubricCategoryDto>>(categoriesElement.GetRawText(), options) ?? [];
+                envelope = JsonSerializer.Deserialize<RubricEnvelopeModel>(rubricJson, options)
+                    ?? throw new JsonException("Job rubric envelope is required.");
+                var adapter = new LegacyRubricAdapter(new RubricOrderNormalizer());
+                return adapter.ProjectLegacyCategories(envelope)
+                    .Select(category => new RubricCategoryDto
+                    {
+                        Name = category.Name,
+                        Weight = category.Weight,
+                        Description = category.Description ?? string.Empty,
+                    })
+                    .ToList();
             }
-        }
-        catch
-        {
+
+            return JsonSerializer.Deserialize<List<RubricCategoryDto>>(categoriesElement.GetRawText(), options) ?? [];
         }
 
         return JsonSerializer.Deserialize<List<RubricCategoryDto>>(rubricJson, options) ?? [];

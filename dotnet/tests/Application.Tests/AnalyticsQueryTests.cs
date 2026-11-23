@@ -18,6 +18,16 @@ public class GetRecruiterAnalyticsQueryTests
         new(_userRepoMock.Object, _jobRepoMock.Object, _appRepoMock.Object,
             _roleRepoMock.Object, _organizationRepoMock.Object);
 
+    [Fact]
+    public async Task Handle_ScopedRepositoryFailure_DoesNotBecomeFalseZeroMetrics()
+    {
+        _userRepoMock.Setup(repository => repository.GetAllAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("synthetic repository unavailable"));
+        var act = () => CreateHandler().Handle(
+            new GetRecruiterAnalyticsQuery("recruiter", null, "u1", "tenant"), CancellationToken.None);
+        await act.Should().ThrowAsync<InvalidOperationException>();
+    }
+
     [Theory]
     [InlineData("admin", null, 2)]
     [InlineData("recruiter", "u1", 1)]

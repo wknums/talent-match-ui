@@ -1,7 +1,10 @@
 import { once } from 'node:events'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { AddressInfo } from 'node:net'
 import express from 'express'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createOrganizationsRouter } from '../../server/routes/organizations.js'
 import {
   OrganizationAdminService,
@@ -93,6 +96,105 @@ afterEach(async () => {
   await Promise.all(closeCallbacks.splice(0).map(close => close()))
 })
 
+describe('persisted organization administration under committed group authority', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'organization-regression-'))
+  let pool: Awaited<ReturnType<typeof import('../../server/storage/db.js').getPool>>
+  let repo: typeof import('../../server/storage/repos/organization-repo.js').organizationRepo
+  const groupId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+  const configurationId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  const proofActor = () => ({
+    ...actor('admin'),
+    administrationProof: {
+      environmentKey: 'synthetic', sqlTargetKey: 'synthetic', authorityVersion: 2,
+      authorizationVersion: 0, mode: 'group' as const, source: 'system_group' as const,
+      validUntil: new Date(Date.now() + 180_000).toISOString(),
+    },
+  })
+  const query = async (text: string) => {
+    let result
+    for (const statement of text.split(';').map(value => value.trim()).filter(Boolean)) {
+      result = await pool.request().query(statement)
+    }
+    return result!
+  }
+  beforeAll(async () => {
+    vi.stubEnv('STORAGE_PROVIDER', 'local')
+    vi.stubEnv('SQLITE_DB_PATH', join(directory, 'organizations.db'))
+    const database = await import('../../server/storage/db.js')
+    await database.initializeDatabase()
+    pool = await database.getPool()
+    repo = (await import('../../server/storage/repos/organization-repo.js')).organizationRepo
+  })
+  beforeEach(async () => {
+    await query(`DELETE FROM ProcessingEvents; DELETE FROM RoleAssignments;
+      DELETE FROM SystemAdministrationConfigurations; DELETE FROM RoleGroupMappings;
+      DELETE FROM OrganizationMemberships; DELETE FROM DepartmentMemberships;
+      DELETE FROM Departments; DELETE FROM Organizations; DELETE FROM Users;
+      INSERT INTO Users (Id,Username,Role,FullName,CreatedAt,AuthenticationProvider,EntraTenantId,EntraObjectId,IsActive,AuthorizationVersion)
+      VALUES ('${actorObjectId}','actor','admin','Actor',datetime('now'),'entra','${tenantId}','${actorObjectId}',1,0),
+      ('${targetObjectId}','target','recruiter','Target',datetime('now'),'entra','${tenantId}','${targetObjectId}',1,0);
+      INSERT INTO Organizations (Id,Name,Status,UpdatedBy) VALUES
+      ('${organizationId}','Primary','active','seed'),('${otherOrganizationId}','Other','active','seed');
+      INSERT INTO Departments (Id,OrganizationId,Name,Status,UpdatedBy) VALUES
+      ('${engineeringDepartmentId}','${organizationId}','Engineering','active','seed'),
+      ('${operationsDepartmentId}','${organizationId}','Operations','active','seed'),
+      ('${otherOrganizationId}','${otherOrganizationId}','Only','active','seed');
+      INSERT INTO RoleGroupMappings (Id,TenantId,GroupObjectId,Role,Purpose,UpdatedBy)
+      VALUES ('${groupId}','${tenantId}','${groupId}','admin','system_admin','seed');
+      INSERT INTO SystemAdministrationConfigurations
+      (Id,EnvironmentKey,TenantId,SqlTargetKey,Mode,GroupObjectId,SystemRoleGroupMappingId,InitialOrganizationId,InitialDepartmentId,AuthorityVersion,CommittedAt,CommittedBy)
+      VALUES ('${configurationId}','synthetic','${tenantId}','synthetic','group','${groupId}','${groupId}',
+      '${organizationId}','${engineeringDepartmentId}',2,datetime('now'),'seed')`)
+  })
+  afterAll(async () => {
+    await pool?.close()
+    vi.unstubAllEnvs()
+    rmSync(directory, { recursive: true, force: true })
+  })
+  it('allows computed global Admin with no personal assignment to mutate another organization', async () => {
+    const created = await repo.createDepartment(proofActor(), otherOrganizationId, { name: 'New' })
+    expect(created).toMatchObject({ organizationId: otherOrganizationId, name: 'New' })
+  })
+  it('rolls back a department mutation when its success audit cannot persist', async () => {
+    await pool.request().query(`CREATE TRIGGER reject_organization_audit BEFORE INSERT ON ProcessingEvents
+      WHEN NEW.Action='department.created' BEGIN SELECT RAISE(ABORT,'synthetic audit failure'); END`)
+    try {
+      await expect(repo.createDepartment(proofActor(), organizationId, { name: 'Must roll back' })).rejects.toBeDefined()
+      expect((await query("SELECT Id FROM Departments WHERE Name='Must roll back'")).recordset).toEqual([])
+    } finally { await pool.request().query('DROP TRIGGER reject_organization_audit') }
+  })
+  it.each(['missing', 'expired', 'generation', 'disabled'])('rejects %s proof despite historical Admin rows', async state => {
+    await query(`INSERT INTO RoleAssignments (Id,UserId,TenantId,UserObjectId,Role,Source,Status,UpdatedBy)
+      VALUES ('${assignmentId}','${actorObjectId}','${tenantId}','${actorObjectId}','admin','bootstrap','active','seed')`)
+    const current = proofActor()
+    if (state === 'missing') delete (current as { administrationProof?: unknown }).administrationProof
+    if (state === 'expired') current.administrationProof.validUntil = new Date(Date.now() - 1).toISOString()
+    if (state === 'generation') current.administrationProof.authorityVersion = 1
+    if (state === 'disabled') await query(`UPDATE Users SET IsActive=0 WHERE Id='${actorObjectId}'`)
+    await expect(repo.createDepartment(current, otherOrganizationId, { name: 'Denied' }))
+      .rejects.toHaveProperty('code', 'forbidden')
+    expect((await query("SELECT Id FROM Departments WHERE Name='Denied'")).recordset).toEqual([])
+  })
+  it('global authority cannot retire the last department or register a foreign default', async () => {
+    await expect(repo.updateDepartment(proofActor(), otherOrganizationId, otherOrganizationId, { status: 'retired' }))
+      .rejects.toHaveProperty('code', 'conflict')
+    await expect(repo.registerMembership(proofActor(), organizationId, {
+      userObjectId: targetObjectId, departmentIds: [otherOrganizationId], defaultDepartmentId: otherOrganizationId,
+    })).rejects.toHaveProperty('code', 'invalid_scope')
+    expect((await query(`SELECT Id FROM OrganizationMemberships WHERE UserId='${targetObjectId}'`)).recordset).toEqual([])
+  })
+  it('a non-default active membership keeps its department in use and never grants a role', async () => {
+    await repo.registerMembership(proofActor(), organizationId, {
+      userObjectId: targetObjectId, departmentIds: [engineeringDepartmentId, operationsDepartmentId],
+      defaultDepartmentId: engineeringDepartmentId,
+    })
+    await expect(repo.updateDepartment(proofActor(), organizationId, operationsDepartmentId, { status: 'retired' }))
+      .rejects.toHaveProperty('code', 'conflict')
+    expect((await query(`SELECT Id FROM RoleAssignments WHERE UserId='${targetObjectId}'`)).recordset).toEqual([])
+    expect((await query(`SELECT Status FROM Departments WHERE Id='${operationsDepartmentId}'`)).recordset[0].Status).toBe('active')
+  })
+})
+
 async function createServer(
   role: 'admin' | 'organization_admin' = 'organization_admin',
   repo = repository(),
@@ -128,6 +230,25 @@ async function createServer(
 }
 
 describe('Stack A Organization Admin service contract', () => {
+  it('rejects reparenting even for computed global Admin before persistence', async () => {
+    const repo = repository()
+    const service = new OrganizationAdminService(repo)
+    await expect(service.updateDepartment(actor('admin'), organizationId, engineeringDepartmentId, {
+      name: 'Moved', organizationId: otherOrganizationId,
+    } as never)).rejects.toMatchObject({ code: 'invalid_scope', statusCode: 400 })
+    expect(repo.updateDepartment).not.toHaveBeenCalled()
+  })
+
+  it('computed global Admin needs no additional organization grant', async () => {
+    const repo = repository()
+    const service = new OrganizationAdminService(repo)
+    await service.createDepartment(actor('admin'), organizationId, { name: 'Operations' })
+    expect(repo.createDepartment).toHaveBeenCalledWith(
+      expect.objectContaining({ globalAdmin: true, organizationAdminIds: [] }),
+      organizationId, { name: 'Operations' },
+    )
+  })
+
   it('lists authorized organizations and departments with display names', async () => {
     const server = await createServer()
 

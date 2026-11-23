@@ -183,3 +183,21 @@ output "entra_stack_b_redirect_uris" {
   description = "Configured Stack B SPA redirect URIs, or empty when unselected"
   value       = module.entra.stack_b_redirect_uris
 }
+output "entra_system_admin_group_object_id" {
+  value = module.entra.system_admin_group_object_id
+}
+output "entra_runtime_verification_principal_ids" {
+  value = module.entra.runtime_verification_principal_ids
+}
+output "entra_administration_stage" {
+  value = module.entra.administration_stage
+}
+output "sql_directory_resolution_principal_id" {
+  value = module.sql.directory_resolution_principal_id
+}
+output "entra_admin_environment_key" {
+  value = var.entra_admin_environment_key != "" ? var.entra_admin_environment_key : var.environment
+}
+output "entra_admin_sql_target_key" {
+  value = var.entra_admin_sql_target_key != "" ? var.entra_admin_sql_target_key : "${module.sql.server_id}/databases/${module.sql.database_name}"
+}

@@ -7,6 +7,18 @@ namespace TalentMatch.Web.Tests;
 public sealed class ApiClientJobScopeTests
 {
     [Fact]
+    public async Task ListJobScopes_AuthorizationFailure_RemainsVisibleInsteadOfEmptyCatalog()
+    {
+        var handler = new MockHttpHandler();
+        handler.SetupResponse("GET", "/api/auth/me", HttpStatusCode.ServiceUnavailable,
+            """{"error":"directory_unavailable","message":"Try again.","correlationId":"scope-correlation"}""");
+        using var httpClient = new HttpClient(handler) { BaseAddress = new Uri("https://app.example/") };
+        var api = new ApiClient(httpClient, new PublicAuthConfiguration("entra"));
+        var act = () => api.ListJobScopeOrganizationsAsync();
+        await act.Should().ThrowAsync<Exception>();
+    }
+
+    [Fact]
     public async Task ListJobScopes_RecruiterUsesEffectiveNamedScopesWithoutAdminEndpoint()
     {
         var handler = new MockHttpHandler();

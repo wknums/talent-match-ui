@@ -13,6 +13,109 @@ namespace TalentMatch.Web.Tests;
 
 public sealed class MainLayoutTests : BunitContext
 {
+    [Fact]
+    public async Task SimpleMode_RouteRefreshRemovesStaleAdminDestinationsInBothMenus()
+    {
+        var handler = new CurrentUserHandler("admin");
+        var browser = new StubNavigationShellBrowser(new(true, false));
+        var cut = RenderLayout(browser, new StubNavigationAuditClient(), handler: handler, authMode: "simple");
+        cut.WaitForAssertion(() => cut.Markup.Should().Contain("Failure Queue"));
+        handler.Role = "recruiter";
+        await cut.InvokeAsync(() => Services.GetRequiredService<NavigationManager>().NavigateTo("/jobs/synthetic"));
+        cut.WaitForAssertion(() => cut.Markup.Should().NotContain("Failure Queue").And.NotContain(">Settings<"));
+        await cut.InvokeAsync(() => cut.FindAll("button").Single(b => b.TextContent.Trim() == "☰").Click());
+        cut.WaitForAssertion(() => cut.Markup.Should().NotContain("Manage Users"));
+        browser.PersistedDesktopPreferences.Should().BeEmpty();
+        cut.Find("[data-testid='navigation-toggle']").GetAttribute("aria-expanded").Should().Be("false");
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("""{"correlationId":"invalid"}""")]
+    [InlineData("""{"correlationId":"99999999-9999-4999-8999-999999999999"}""")]
+    public async Task AuditTransport_DoesNotInventMissingOrMatchingCorrelation(string outcome)
+    {
+        using var http = new HttpClient(new NavigationOutcomeHandler(outcome)) { BaseAddress = new("http://localhost") };
+        using var api = new ApiClient(http);
+        var request = new NavigationAuditRequest(NavigationAuditAction.Collapse, Guid.NewGuid(), DateTimeOffset.UtcNow);
+        var action = () => api.RecordNavigationAsync(request);
+        await action.Should().ThrowAsync<InvalidOperationException>();
+    }
+
+    [Fact]
+    public async Task CollapsedShell_RefreshesCurrentAuthorityWithoutChangingRouteFormOrPreference()
+    {
+        var browser = new StubNavigationShellBrowser(new(true, false));
+        var handler = new CurrentUserHandler("admin");
+        var probe = new BodyProbeState();
+        var audit = new StubNavigationAuditClient();
+        var cut = RenderLayout(browser, audit, probe, handler: handler);
+        cut.WaitForAssertion(() => cut.Markup.Should().Contain("Settings"));
+        await cut.InvokeAsync(() => cut.FindAll("button").Single(b => b.TextContent.Trim() == "☰").Click());
+        cut.Markup.Should().Contain("Manage Users");
+        var navigation = Services.GetRequiredService<NavigationManager>();
+        var uri = navigation.Uri;
+        cut.Find("input[data-testid='draft']").Change("unsaved retained value");
+        handler.Role = "organization_admin";
+        await cut.InvokeAsync(() => Services.GetRequiredService<ApiClient>().GetCurrentUserResultAsync());
+        cut.WaitForAssertion(() =>
+        {
+            cut.Markup.Should().NotContain(">Settings<").And.NotContain("Failure Queue");
+            cut.Markup.Should().NotContain("Manage Users");
+            cut.Markup.Should().Contain("Organizations").And.Contain("Access management");
+        });
+        handler.Denied = true;
+        await cut.InvokeAsync(() => Services.GetRequiredService<ApiClient>().GetCurrentUserResultAsync());
+        cut.WaitForAssertion(() =>
+        {
+            cut.Find("article").HasAttribute("inert").Should().BeTrue();
+            cut.Markup.Should().NotContain("Organizations").And.NotContain("Access management");
+        });
+        handler.Denied = false;
+        handler.Role = "admin";
+        await cut.InvokeAsync(() => Services.GetRequiredService<ApiClient>().GetCurrentUserResultAsync());
+        cut.WaitForAssertion(() => cut.Markup.Should().Contain("Settings"));
+        cut.Find("input[data-testid='draft']").GetAttribute("value").Should().Be("unsaved retained value");
+        probe.InitializationCount.Should().Be(1);
+        navigation.Uri.Should().Be(uri);
+        cut.Find("[data-testid='navigation-toggle']").GetAttribute("aria-expanded").Should().Be("false");
+        browser.PersistedDesktopPreferences.Should().BeEmpty();
+        audit.Requests.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task PendingAudit_KeepsBodyAndPreferenceUntilOneCorrelatedOutcome()
+    {
+        var browser = new StubNavigationShellBrowser(new(false, false));
+        var audit = new StubNavigationAuditClient();
+        var completion = new TaskCompletionSource<NavigationAuditResult>();
+        audit.OnRecord = _ => completion.Task;
+        var probe = new BodyProbeState();
+        var cut = RenderLayout(browser, audit, probe);
+        cut.Find("input[data-testid='draft']").Change("draft");
+        var pending = cut.InvokeAsync(() => cut.Find("[data-testid='navigation-toggle']").Click());
+        cut.WaitForAssertion(() => audit.Requests.Should().ContainSingle());
+        cut.Find("[data-testid='navigation-toggle']").GetAttribute("aria-expanded").Should().Be("true");
+        browser.PersistedDesktopPreferences.Should().BeEmpty();
+        completion.SetResult(new(audit.Requests.Single().CorrelationId));
+        await pending;
+        cut.WaitForAssertion(() => browser.PersistedDesktopPreferences.Should().Equal(true));
+        cut.Find("input[data-testid='draft']").GetAttribute("value").Should().Be("draft");
+        probe.InitializationCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Expired_authority_has_visible_recovery_but_does_not_make_sign_in_inert()
+    {
+        var browser = new StubNavigationShellBrowser(new(DesktopCollapsed: false, IsCompact: false));
+        var cut = RenderLayout(browser, new StubNavigationAuditClient());
+        Services.GetRequiredService<ApiClient>().Dispose();
+        cut.Render();
+        cut.Find("article").HasAttribute("inert").Should().BeTrue();
+        cut.FindAll("button").Should().Contain(x => x.TextContent.Contains("Refresh access"));
+        await cut.InvokeAsync(() => Services.GetRequiredService<NavigationManager>().NavigateTo("/authentication/login"));
+        cut.WaitForAssertion(() => cut.Find("article").HasAttribute("inert").Should().BeFalse());
+    }
     private const string OrganizationId = "30000000-0000-4000-8000-000000000001";
     private const string DepartmentId = "40000000-0000-4000-8000-000000000001";
 
@@ -190,16 +293,20 @@ public sealed class MainLayoutTests : BunitContext
         StubNavigationShellBrowser browser,
         StubNavigationAuditClient audit,
         BodyProbeState? probe = null,
-        string role = "admin")
+        string role = "admin",
+        CurrentUserHandler? handler = null,
+        string authMode = "entra")
     {
         var configuration = new PublicAuthConfiguration(
-            "entra",
+            authMode,
             TenantId: "10000000-0000-4000-8000-000000000001",
             ClientId: "client-id",
             Authority: "https://login.microsoftonline.com/tenant",
             ApiScope: "api://talentmatch/access_as_user",
             ApiBaseAddress: "http://localhost/");
-        var client = new HttpClient(new CurrentUserHandler(role))
+        handler ??= new CurrentUserHandler(role);
+        handler.Simple = authMode == "simple";
+        var client = new HttpClient(handler)
         {
             BaseAddress = new Uri("http://localhost"),
         };
@@ -232,6 +339,7 @@ public sealed class MainLayoutTests : BunitContext
     private sealed class BodyProbe : ComponentBase
     {
         [Parameter] public BodyProbeState State { get; set; } = default!;
+        private string draft = "";
 
         protected override void OnInitialized() => State.InitializationCount++;
 
@@ -240,6 +348,11 @@ public sealed class MainLayoutTests : BunitContext
             builder.OpenElement(0, "div");
             builder.AddAttribute(1, "data-testid", "body-probe");
             builder.AddContent(2, "Routed page content");
+            builder.CloseElement();
+            builder.OpenElement(3, "input");
+            builder.AddAttribute(4, "data-testid", "draft");
+            builder.AddAttribute(5, "value", draft);
+            builder.AddAttribute(6, "onchange", EventCallback.Factory.Create<ChangeEventArgs>(this, e => draft = e.Value?.ToString() ?? ""));
             builder.CloseElement();
         }
     }
@@ -301,6 +414,9 @@ public sealed class MainLayoutTests : BunitContext
 
     private sealed class CurrentUserHandler(string role) : HttpMessageHandler
     {
+        public string Role { get; set; } = role;
+        public bool Denied { get; set; }
+        public bool Simple { get; set; }
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
@@ -325,9 +441,11 @@ public sealed class MainLayoutTests : BunitContext
                 });
             }
 
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            return Task.FromResult(new HttpResponseMessage(Denied ? HttpStatusCode.Forbidden : HttpStatusCode.OK)
             {
-                Content = new StringContent(Authorization(role), Encoding.UTF8, "application/json"),
+                Content = new StringContent(Denied ? """{"error":"assignment_missing","message":"Access removed"}"""
+                    : Simple ? JsonSerializer.Serialize(new { id = "synthetic", username = "synthetic", fullName = "Actor", role = Role })
+                    : Authorization(Role), Encoding.UTF8, "application/json"),
             });
         }
 
@@ -364,8 +482,21 @@ public sealed class MainLayoutTests : BunitContext
                         assignmentSource = "delegated",
                     },
                 },
-            tokenIssuedAt = "2026-08-01T10:00:00Z",
-            refreshRequiredAt = "2026-08-01T10:15:00Z",
+            tokenIssuedAt = DateTimeOffset.UtcNow,
+            refreshRequiredAt = DateTimeOffset.UtcNow.AddMinutes(3),
+            administrationMode = "group",
+            authorityVersion = 2,
+            adminEntitlement = role == "admin" ? new { source = "system_group", evaluatedAt = DateTimeOffset.UtcNow,
+                validUntil = DateTimeOffset.UtcNow.AddMinutes(3) } : null,
         });
+    }
+
+    private sealed class NavigationOutcomeHandler(string outcome) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(outcome, Encoding.UTF8, "application/json"),
+            });
     }
 }

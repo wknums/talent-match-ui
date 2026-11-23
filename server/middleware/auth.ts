@@ -37,7 +37,23 @@ interface TokenValidator {
 }
 
 interface AuthorizationResolver {
-  resolve(claims: NormalizedEntraClaims): Promise<ServerAuthorizationContext>
+  resolve(claims: NormalizedEntraClaims, correlationId?: string): Promise<ServerAuthorizationContext>
+}
+
+/** Token-only entry point; callers must attach it to the exact candidate POST only. */
+export function createCandidateTokenMiddleware(tokenValidator: TokenValidator) {
+  return async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    ensureCorrelationId(req, res)
+    try {
+      const match = /^Bearer ([^\s]+)$/i.exec(req.get('Authorization') ?? '')
+      if (!match) throw new EntraTokenError('auth_required', '')
+      req.entraClaims = await tokenValidator.validate(match[1])
+      next()
+    } catch (error) {
+      if (!(error instanceof EntraTokenError)) return next(error)
+      return sendAuthorizationError(req, res, mapAuthorizationError(error, { code: 'invalid_token', statusCode: 401 }))
+    }
+  }
 }
 
 export interface AuthorizationAuditWriter {
@@ -124,7 +140,7 @@ export function createAuthMiddleware(options: AuthMiddlewareOptions = {}) {
       }
 
       claims = await options.tokenValidator.validate(match[1])
-      const context = await options.authorizationResolver.resolve(claims)
+      const context = await options.authorizationResolver.resolve(claims, requestCorrelationId)
       req.entraClaims = claims
       req.authorizationContext = context
       req.user = toCompatibilityUser(context)
@@ -157,6 +173,7 @@ export function createAuthMiddleware(options: AuthMiddlewareOptions = {}) {
         tenantId: claims?.tenantId,
         result: 'denied',
         reasonCode: code,
+        ...(err instanceof AuthorizationError ? err.administrationDetails : undefined),
       }, requestCorrelationId)
       return sendAuthorizationError(req, res, mapAuthorizationError(
         err,

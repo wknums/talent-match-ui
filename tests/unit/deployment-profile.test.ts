@@ -75,6 +75,19 @@ afterEach(() => {
 })
 
 describe('generated shared deployment settings', () => {
+  it('persists initial SQL coordinates and stable journal keys before identity/app outputs exist', () => {
+    const path = profile('ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID=\nENTRA_BOOTSTRAP_ADMIN_OBJECT_ID=approved-operator\n')
+    const shared = sharedOutputs()
+    for (const key of Object.keys(shared)) if (!key.startsWith('sql_')) delete shared[key]
+    synchronizeDeploymentProfile(path, 'sql', { shared }, { ...configuration, ENVIRONMENT: 'test' })
+    const saved = readFileSync(path, 'utf8')
+    expect(saved).toContain('SQL_SERVER_NAME="deployed-sql"')
+    expect(saved).toContain('ENTRA_ADMIN_ENVIRONMENT_KEY="test"')
+    expect(saved).toContain('/databases/deployed database"')
+    expect(saved).toContain('ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID=approved-operator')
+    expect(saved).not.toContain('ENTRA_API_APP_CLIENT_ID=')
+  })
+
   it('saves SQL coordinates and fills public resource, Entra, identity, and source settings', () => {
     const path = profile()
     synchronizeDeploymentProfile(path, 'shared', { shared: sharedOutputs() }, configuration)
@@ -140,7 +153,12 @@ describe('generated shared deployment settings', () => {
     const path = profile()
     const outputs = sharedOutputs()
     delete outputs.identity_stack_a_id
-    synchronizeDeploymentProfile(path, 'shared', { shared: outputs }, {
+    outputs.identity_stack_b_client_id = output('synthetic-reader-client')
+    outputs.entra_runtime_verification_principal_ids = output({
+      stack_b: '11111111-1111-4111-8111-111111111111',
+    })
+    outputs.entra_admin_environment_key = output('synthetic-environment')
+    const result = synchronizeDeploymentProfile(path, 'shared', { shared: outputs }, {
       ...configuration, STACK_TARGET: 'stack-b', APP_AUTH_MODE: 'simple',
       AZ_KEY_VAULT_ENABLED: 'FALSE', AZ_APIM_ENABLED: 'FALSE', AZ_APP_INSIGHTS_ENABLED: 'FALSE',
       MICROSOFT365_SOURCE_MODE: 'mock',
@@ -148,6 +166,7 @@ describe('generated shared deployment settings', () => {
     const saved = readFileSync(path, 'utf8')
     expect(saved).toContain('AZ_IDENTITY_STACK_B_NAME="identity-b"')
     expect(saved).not.toMatch(/STACK_A|ENTRA_|KEY_VAULT|APIM|INSIGHTS|MICROSOFT365|BULK_AUTH/)
+    expect(result.warnings).toEqual([])
   })
 
   it.each(['sql_server_id', 'sql_server_name', 'sql_database_name', 'sql_server_fqdn'])(
@@ -206,7 +225,8 @@ describe('generated shared deployment settings', () => {
     delete outputs.key_vault_id
     delete outputs.entra_stack_b_redirect_uris
     const result = synchronizeDeploymentProfile(path, 'shared', { shared: outputs }, configuration)
-    expect(result.warnings).toHaveLength(2)
+    expect(result.warnings).toHaveLength(3)
+    expect(result.warnings.join('\n')).toContain('Administration environment key is unavailable')
     expect(result.warnings.join('\n')).toContain('key_vault_id')
     expect(result.warnings.join('\n')).toContain('entra_stack_b_redirect_uris')
     expect(readFileSync(path, 'utf8')).not.toContain('AZ_KEY_VAULT_RG=')

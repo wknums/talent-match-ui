@@ -3,6 +3,7 @@ import { Router } from 'express'
 import type { AuthenticatedRequest } from '../middleware/auth.js'
 import { jobRepo, applicationRepo } from '../storage/repos/index.js'
 import { auditService } from '../services/audit.js'
+import { authorizeJobResources } from '../middleware/job-resource-authorization.js'
 import type {
   Application, ApplicationDocument,
   ManualReviewData, ManualReviewAuditEntry
@@ -42,6 +43,7 @@ function normalizeDecision(value: unknown): 'Eligible' | 'Excluded' | 'NeedsManu
 
 export function createApplicationsRouter() {
   const router = Router()
+  authorizeJobResources(router, true)
   const audit = auditService
 
   // POST /api/jobs/:jobId/applications/upload - bulk upload

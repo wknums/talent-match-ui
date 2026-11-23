@@ -1,5 +1,8 @@
 # Data Model: Entra Login and Authorization
 
+**Updated**: 2026-10-30. Additive target design, not an implemented migration.
+Group-derived global Admin is computed from current directory evidence and the committed configuration; it is not a personal `RoleAssignment`.
+
 ## Enumerations
 
 ### AuthenticationProvider
@@ -22,9 +25,11 @@
 
 | Value | Meaning |
 | --- | --- |
-| `group` | User is a direct member of a mapped security group assigned to an app role |
+| `group` | Persisted ordinary scoped group assignment; not a prerequisite for configured system-group Admin |
 | `delegated` | Application Admin or Organization Admin grants an application-managed scoped role |
-| `bootstrap` | Verified SQL Microsoft Entra administrator is directly assigned the Admin app role |
+| `bootstrap` | Legacy individual-only Admin seed; cannot authorize in committed group mode |
+
+`system_group` is an **API/computed authorization source**, not a persisted personal assignment source. One configured group binding plus current proof derives authority for every eligible member.
 
 ### RoleAssignmentStatus
 
@@ -50,7 +55,7 @@ The existing shared `Users` table remains the user profile surface for both stac
 | `PasswordHash` | string(128) | Simple only | Null for Entra users |
 | `PasswordResetRequired` | boolean | Simple only | Always false for Entra users |
 | `IsActive` | boolean | Yes | Local application deny switch; defaults true |
-| `AuthorizationVersion` | integer | Entra only | Optimistic concurrency token; starts at 0 and increments after each successful access-management mutation |
+| `AuthorizationVersion` | integer | Entra only | Optimistic concurrency token; increment on authorization-relevant manual or automatic context changes, not converged retries |
 | `CreatedAt` | UTC timestamp | Yes | Immutable creation time |
 | `LastLogin` | UTC timestamp | No | Updated after successful authorization resolution |
 
@@ -65,9 +70,10 @@ The existing shared `Users` table remains the user profile surface for both stac
 - `simple` requires `PasswordHash` and forbids Entra identifiers.
 - `entra` requires both Entra identifiers, requires null `PasswordHash`, and sets `PasswordResetRequired=false`.
 - Email, username, and full name changes never change identity or authorization.
-- An Entra user has no tenant-wide role snapshot; active scoped assignments and validated token claims are always required.
-- A tenant-validated first sign-in may create or refresh an active profile with no memberships or assignments; this is a pending-access profile and remains denied with `assignment_missing` until atomic onboarding succeeds.
+- An Entra user has no authoritative tenant-wide role snapshot. Ordinary authority requires valid scoped assignments; global group authority requires current evidence and the selected configuration, not a personal role record.
+- A tenant-validated ordinary first sign-in may create/refresh a pending-access profile, denied until scoped onboarding. An eligible system-group member instead receives automatic transactional profile/context provisioning and computed Admin on first authorized access.
 - A disabled Entra profile remains discoverable to authorized administrators but always fails protected authorization with `identity_disabled`.
+- Profile upsert/automatic reconciliation never changes an existing `IsActive=false` to true. Directory-enabled status is verified separately; group membership overrides neither disablement.
 
 ## Entity: Organization
 
@@ -153,6 +159,7 @@ Maps one tenant-local security group to an application role and business scope.
 | `OrganizationId` | UUID | Conditional | Required for every role except application-wide `admin` |
 | `DepartmentId` | UUID | Conditional | Required for recruiter; optional for Analytics Viewer |
 | `Enabled` | boolean | Yes | Disabled mappings deny all dependent assignments |
+| `Purpose` | enum | Yes | `scoped` or `system_admin`; only the committed selected system mapping can derive global Admin |
 | `CreatedAt` | UTC timestamp | Yes | Immutable creation time |
 | `UpdatedAt` | UTC timestamp | Yes | Last configuration change |
 | `UpdatedBy` | string | Yes | Immutable Entra actor key or deployment identity |
@@ -160,7 +167,7 @@ Maps one tenant-local security group to an application role and business scope.
 ### RoleGroupMapping Indexes and Validation
 
 - Unique index on (`TenantId`, `GroupObjectId`).
-- `admin` requires empty organization and department and is reserved for explicitly approved platform administration.
+- `admin` requires empty organization and department. In group mode, only the mapping referenced by the committed system configuration is usable; older global mappings are suppressed and retired.
 - `organization_admin` requires an active organization and forbids department scope.
 - `recruiter` requires an active organization and one active department owned by that organization.
 - `business_panel` requires an active organization and permits optional department scope owned by that organization.
@@ -169,7 +176,7 @@ Maps one tenant-local security group to an application role and business scope.
 
 ## Entity: RoleAssignment
 
-Represents the application's explicit authorization of one Entra user. It complements, but never replaces, the Entra app-role assignment.
+Represents persisted ordinary scoped authority or a legacy individual bootstrap. It is not required for system-group Admin and cannot preserve that authority after membership removal.
 
 | Field | Type | Required | Rules |
 | --- | --- | --- | --- |
@@ -177,8 +184,8 @@ Represents the application's explicit authorization of one Entra user. It comple
 | `UserId` | UUID/string | Yes | Foreign key to `Users.Id` |
 | `TenantId` | UUID | Yes | Must match user and configured tenant |
 | `UserObjectId` | UUID | Yes | Must match user and token `oid` |
-| `Role` | ApplicationRole | Yes | Must match token role and mapping role |
-| `OrganizationId` | UUID | Conditional | Copied immutable scope from mapping; null only for bootstrap Admin |
+| `Role` | ApplicationRole | Yes | Source-specific validation; ordinary mapped roles agree with mapping, delegated roles need no token role |
+| `OrganizationId` | UUID | Conditional | Required for ordinary scoped roles; null for historical global/legacy bootstrap rows |
 | `DepartmentId` | UUID | Conditional | Copied immutable scope from mapping when present |
 | `RoleGroupMappingId` | UUID | Group only | Foreign key to enabled mapping; null for delegated/bootstrap |
 | `Source` | RoleAssignmentSource | Yes | `group`, `delegated`, or `bootstrap` |
@@ -188,17 +195,22 @@ Represents the application's explicit authorization of one Entra user. It comple
 | `CreatedAt` | UTC timestamp | Yes | First creation time |
 | `UpdatedAt` | UTC timestamp | Yes | Last transition time |
 | `UpdatedBy` | string | Yes | Actor immutable identity or deployment identity |
+| `ManagementSource` | enum/string | Yes after adoption | `deployment`, `application`, or `independent`; provenance, never an authority shortcut |
+| `ManagedTransitionId` | UUID | No | Transition that created/adopted/retired this grant; preserve historical attribution |
 
 ### RoleAssignment Indexes and Validation
 
-- At most one active assignment per (`TenantId`, `UserObjectId`, `RoleGroupMappingId`).
-- Unique idempotency key on (`TenantId`, `UserObjectId`, `Source`, `Role`, `OrganizationId`, `DepartmentId`).
+- For `group` assignments only, at most one active assignment per (`TenantId`, `UserObjectId`, `RoleGroupMappingId`), filtered to active rows with a non-null mapping. Delegated and bootstrap assignments with null mappings are excluded from this uniqueness rule.
+- For `delegated` assignments only, at most one active assignment per (`TenantId`, `UserObjectId`, `Role`, `OrganizationId`, `DepartmentId`). Different organizations, departments, or roles remain independent valid grants for the same user. A null department denotes one organization-wide scope, not a distinct value on each insertion; Azure SQL, SQLite, and EF mappings MUST enforce equivalent duplicate-scope rejection.
+- Repeated requests converge using the corresponding source-specific active key above rather than a universal mapping or scope key. Revoked assignment history is outside active uniqueness constraints and MUST remain preserved.
 - `group` requires `RoleGroupMappingId`, and role/tenant must equal the referenced mapping.
 - `delegated` requires null `RoleGroupMappingId`, a non-global organization scope, required memberships, and an actor authorized to grant that role in the organization.
 - Scoped group assignments require active organization membership; department-scoped assignments also require active membership in the mapped department.
-- `bootstrap` requires null mapping and scope IDs, role `admin`, and the configured bootstrap object ID.
+- `bootstrap` requires null mapping and scope IDs, role `admin`, and the configured individual object ID in committed individual mode only.
 - A user cannot activate an assignment when `Users.IsActive=false`.
 - Assignment rows are revoked, never deleted, so history remains auditable.
+- In group mode, every old personal/global Admin row is ignored regardless of source/status/token claims; retirement revokes those rows without deleting scoped grants.
+- Do not insert `system_group` personal rows. A historical projection or audit event cannot become a grant.
 
 ## Logical Model: EntraAccessAggregate
 
@@ -251,13 +263,16 @@ Returned by `/api/auth/me` and attached to protected server requests after succe
 | `tenantId` | Validated access-token `tid` |
 | `objectId` | Validated access-token `oid` |
 | `username`, `fullName`, `email` | User display profile |
-| `globalRole` | `admin` for a valid bootstrap/platform assignment; otherwise null; membership is still required |
+| `globalRole` | `admin` for current eligible selected-group proof, or valid legacy individual bootstrap in individual mode; otherwise null |
 | `memberships` | Active organizations and their active departments |
 | `memberships[].defaultDepartmentId` | Explicit active default selected for that organization |
-| `authorizations` | All active role assignments with role, organization ID, optional department ID, and source |
+| `authorizations` | Valid persisted scoped authorizations plus one synthetic global `system_group` authorization when eligible; it has null organization/department |
 | `authorizationVersion` | Current optimistic version of the Entra access aggregate |
+| `administrationMode` | Committed `group` or `individual` mode |
+| `authorityVersion` | Current shared configuration generation; checked on every protected operation |
+| `adminEntitlement` | Null, or safe source/evaluation/expiry metadata; never raw directory membership or bearer evidence |
 | `tokenIssuedAt` | Access-token `iat` |
-| `refreshRequiredAt` | `tokenIssuedAt + 15 minutes` |
+| `refreshRequiredAt` | Earliest token freshness boundary or directory evidence expiry; never sliding |
 
 ### Authorization Resolution Invariants
 
@@ -265,16 +280,123 @@ An Entra request is authorized only when all conditions hold:
 
 1. Signature, issuer, audience, tenant, authorized client, delegated scope, lifetime, and maximum token age validate.
 2. `oid` is present and identifies an active Entra `User` in the configured tenant.
-3. If `roles` is present, it contains only supported application roles; bootstrap and group assignments have their matching token role.
-4. At least one active `RoleAssignment` exists. Delegated assignments are authorized by SQL state and do not require a token role claim.
-5. For each group assignment, token `groups` contains the mapped group and the mapping is enabled.
-6. For `bootstrap` source, the user object ID equals the configured bootstrap administrator and the user has at least one valid organization/department membership.
+3. Optional `roles` contain only supported values. In group mode, a direct/historical `admin` claim is not authority.
+4. Either current selected-group global proof exists or at least one independent valid scoped/legacy assignment applies. There is no personal SQL-role prerequisite for a system-group member.
+5. Group-global evidence is complete, direct-user-only, fresh and bound to the committed configuration. Ordinary scoped group assignments satisfy their own source checks.
+6. For legacy `bootstrap`, committed mode is individual, object ID matches the selected enabled individual and required personal context exists.
 7. Every scoped assignment has the required active organization and department memberships.
 8. Every active organization membership has a valid explicit default pointing to one of its active department memberships; this validation never grants authority.
-9. The requested job/action has a valid organization/department pair and is satisfied by an applicable assignment.
+9. The requested job/action has a valid organization/department pair and is satisfied by global Admin or an applicable scoped assignment. Global Admin is not restricted to personal memberships.
 10. If multiple assignments apply, the highest role in the hierarchy is used only inside that exact scope; assignments never broaden access into another organization.
 
-Failure of any invariant produces no partial authorization context.
+Failure of required proof produces no partial privileged context. Loss of group Admin does not invalidate independently valid scoped authority. Local disablement denies every role. Expired/partial/unreadable directory evidence cannot renew an allow; safe denial includes a correlation ID and next action.
+
+## Entity: SystemAdministrationConfiguration
+
+Exactly one committed row per environment/tenant/SQL-target key. A desired environment setting and a pending candidate are not automatically committed authority.
+
+| Field | Type | Rules |
+| --- | --- | --- |
+| `Id`, `EnvironmentKey` | UUID / opaque key | Unique environment target, never a client-selected tenant override |
+| `TenantId`, `SqlTargetKey` | UUID / opaque key | Bound to declared environment and selected server/database |
+| `Mode` | enum | `group` or `individual` |
+| `GroupObjectId` | UUID/null | Required only in group mode |
+| `LegacyIndividualObjectId` | UUID/null | Authoritative only in individual mode; retained history never enables fallback |
+| `SystemRoleGroupMappingId` | UUID/null | Group mode references exact enabled global Admin mapping |
+| `InitialOrganizationId`, `InitialDepartmentId` | UUID | Active same-organization pair for automatic initial context |
+| `AuthorityVersion` | integer | Monotonic CAS generation; each request checks committed version |
+| `CommittedTransitionId`, `CommittedAt`, `CommittedBy` | UUID/time/actor | Immutable audit linkage |
+
+Uniqueness: one committed configuration per target; one selected global mapping; mode-dependent principal nullability and initial department composite FK. SQLite uses equivalent constraints/CAS transactions. No interactive group “User” row is created.
+
+## Computed Model: DirectoryAdministrationEvidence
+
+| Field | Type | Rules |
+| --- | --- | --- |
+| `TenantId`, `GroupObjectId`, `AuthorityVersion` | key | Configured target/generation only |
+| `CollectionStartedAt`, `CollectedAt`, `ExpiresAt` | UTC | Expiry ≤ collection start + 5 minutes, including pagination time |
+| `DirectMemberObjectIds`, `EligibleUserObjectIds` | transient sets | All pages; only enabled workforce direct users qualify |
+| `CompositionValidated`, `Complete` | boolean | Every direct type checked; transitive set used only as prohibited-type/completeness veto |
+| `ActorObjectId`, `AccountEnabled`, `UserType` | transient proof | Explicitly selected non-null properties; actor in eligible set |
+| `FailureCode`, `CorrelationId` | safe metadata | Partial/null/permission/race/overage-resolution failure denies |
+
+No reusable token/raw claim set is stored in this model or returned to clients. A cache entry is not authority after expiry/version change and cannot be extended by use, restart, failure or a new API token.
+
+## Entity: AdministrationTransition
+
+| Field | Type | Rules |
+| --- | --- | --- |
+| `Id`, `TargetKey`, `DesiredFingerprint` | UUID/key/hash | Idempotency key binds exact environment, SQL target and desired selection |
+| `PriorConfiguration`, `CandidateConfiguration` | versioned descriptors | Before-image and validated intended principal/context; no credentials |
+| `Phase` | enum | `preflight`, `prepared`, `sql_switched`, `replacement_verified`, `authority_committed`, `retiring`, `complete`, `failed`, `rollback_pending`, `rolled_back` |
+| `CommittedVersion`, `CandidateVersion` | integer | Prevent stale candidate promotion |
+| `LeaseOwner`, `LeaseExpiresAt`, `FencingToken` | key/time/integer | One live transition per target; stale owner cannot write/commit |
+| `SupersedesTransitionId`, `SupersededByTransitionId`, `SupersededAt` | nullable UUID/UTC | Exact linked, audited explicit rollback handoff; old failed candidate/history are immutable and cannot resume |
+| `ExternalOperations` | checkpoint records | Intent, operation ID, read-back state/hash, completed/incomplete result per plane |
+| `PriorSqlAdministrator`, `GrantInventory` | provenance descriptors | Exact prior selection/settings and deployment-owned grant identities |
+| `VerificationReceipts` | child references | Candidate-bound actor/stack/SQL proof with timestamps and expiry |
+| `StartedAt`, `UpdatedAt`, `ActorId`, `CorrelationId`, `FailureCode` | metadata | Immutable event history with current checkpoint |
+
+Before SQL is reachable, keep the same minimal journal durably in protected deployment state; link/mirror to SQL once available. Fenced durable locking must exist before side effects. One active transition per target; retry with same desired fingerprint resumes, while a changed selection requires an explicit new transition. Journal and live external state are reconciled on resume.
+
+Failed transitions retain the active-target slot until an explicitly selected rollback
+atomically supersedes the exact failed transition. Under the current valid target
+lease/fence, the repository checks its immutable fingerprint, candidate version,
+abandoned fence, target and committed-version CAS, marks only that row superseded,
+inserts the new `rollback_pending` transition and appends audits in one serializable
+transaction. The unique active-target index still includes ordinary failed rows;
+only explicitly superseded history is excluded. Audit/insert failure releases
+nothing. Superseded rows remain **failed**, not `complete` or `rolled_back`; their
+receipts, operations, before-images and provenance remain intact. They cannot
+acquire a lease, checkpoint, add proof or promote.
+
+The protected journal reserves the exact pending handoff before repository
+supersession and activates the replacement pointer only after reading SQL's
+acknowledgement. Higher-fence recovery reconciles crashes on either side of that
+acknowledgement without creating another replacement. Preserve both the requested
+prior descriptor and the actual observed committed descriptor if promotion raced
+with handoff. New candidate version is
+`max(actual committed version + 1, abandoned candidate version + 1)`; version gaps
+are intentional. Target fencing is monotonic across transitions, not reset to one.
+The replacement has an empty receipt/operation set and requires fresh, matching
+actor/mode/SQL/all-included-runtime proof. Superseding a failed cleanup does not
+revoke still-committed application authority before the replacement CAS.
+
+### VerificationReceipt and ManagedGrantProvenance
+
+Individual directory proof additionally binds configured API service-principal resource
+ID and enabled Admin app-role ID to the exact direct `User` principal in complete
+`appRoleAssignedTo` results. The selected runtime reader uses the explicitly approved
+application `Application.Read.All`, not Directory.Read.All or operator attestation.
+Replication delays do not extend proof expiry or permit instantaneous guarantees.
+
+Receipts bind transition/candidate version and its server-selected mode/principal, verifier tenant/object ID, mode-specific directory evidence interval, local enabled state, stack runtime/version and full capability-inventory result, SQL target/admin ID and bootstrap result, verified/expiry time and audit reference. Group candidates require complete current eligible direct-membership proof. Explicit individual candidates require the exact configured enabled workforce user, enabled direct Admin app-role assignment and `admin` claim, valid candidate-bound active bootstrap assignment and required personal context; prior-group membership is not required. Both modes deny an explicitly disabled application identity. Directory proof expires no later than five minutes after collection starts; receipts cannot outlive it or substitute across modes/candidates. Results are server/operator-established, not arbitrary client booleans. At least one selected actor's live SQL plus all-included-stack application verification gates promotion; group acceptance exercises two members. Do not retain tokens.
+
+Grant provenance binds principal object ID/SID, resource, role/permission, management source, originating/adopting/retiring transition and before/after state. Unknown historic SQL ownership blocks that retirement item pending explicit classification; it never licenses deleting independent permissions. Preserve append-only history.
+
+Grant drift observations are append-only and do not rewrite the original inventory.
+Reviewed classifications bind the latest exact observed grant/scope hash; an absent,
+changed or reintroduced grant requires current review. Observation after an ambiguous
+crash is not evidence that the deployment created a grant. Acknowledged creation
+and exact immutable-ID readback are required before recording deployment ownership.
+
+Candidate APIs produce application-only receipts (`productionAuthorityGranted=false`).
+Members use their own registered application sessions on every included runtime;
+operator tooling consumes persisted receipt/audit references, never another
+member's token or an Azure-CLI API bearer outside the existing client allowlist.
+After CAS, ordinary protected `/api/auth/me` emits server-derived committed
+generation/principal/target/runtime/inventory/expiry audit metadata. Final readback
+uses these current normal-session events plus independently refreshed self-SQL
+proof; it never reopens the candidate authorization exception after promotion.
+
+### Transition and automatic-context invariants
+
+- Candidate preparation grants no production business authority. Required individual-mode grants may be restored with provenance for candidate verification, but cannot authorize against committed group mode. Evaluate the candidate only in the narrow verification use case; ordinary routes use committed configuration. The old committed application path is not retired before replacement verification; promotion atomically changes the sole authority generation.
+- SQL's single administrator slot can change before application promotion. A partial failure is recorded, never represented as two simultaneous SQL administrators or automatic rollback.
+- External side effects are not inside an EF/SQL transaction. Obtain fresh directory evidence first; inside the serializable personal-context transaction recheck user disablement, evidence expiry, configuration version and optimistic versions. Retry on races, never reactivate a disabled user.
+- Unique identity/membership/default constraints plus deterministic locking make concurrent first access converge. Preserve a valid existing default. Create missing required initial context from the committed configuration; corrupt/irreconcilable existing scope data fails validation, not arbitrary default inference.
+- Promotion/retirement increments generation and invalidates caches; obsolete global grants cannot authorize even if external cleanup later fails. Preserve grants required by the newly committed mode/principal; legacy Admin rows remain non-authoritative in group mode.
+- Rollback is a new explicitly selected, validated transition with fresh mode-specific proof, including an individual outside the prior group. Interrupted rollback reacquires fencing and refreshes receipts without early promotion or automatic fallback; it does not delete additive schema, data or history.
 
 ## Existing Entity: ProcessingEvent
 
@@ -301,6 +423,13 @@ Reuse the shared immutable audit stream. Required authorization actions are:
 - `auth.seed.checked`
 - `auth.seed.applied`
 - `auth.seed.failed`
+- `auth.admin.group.denied`
+- `auth.admin.context.provisioned`
+- `auth.admin.configuration.changed`
+- `auth.admin.transition.checkpoint`
+- `auth.admin.transition.failed`
+- `auth.admin.authority.retired`
+- `auth.admin.recovery`
 - `navigation.sidebar.collapsed`
 - `navigation.sidebar.expanded`
 
@@ -331,9 +460,9 @@ active ──documented revoke starts──────> revoked
 revoked ──documented reassign succeeds─> active
 ```
 
-- New group-sourced assignment: ensure organization/department membership, Entra group membership, and app-role assignment first, then activate the SQL assignment.
+- New ordinary scoped group-sourced assignment: ensure organization/department membership, Entra group membership, and app-role assignment first, then activate the SQL assignment. This is not the system-group Admin path.
 - New delegated assignment: validate the tenant-verified profile, actor authority, and memberships, then activate the audited SQL assignment without Microsoft Graph mutation.
-- Group revocation: revoke the targeted SQL assignment first, then remove only the corresponding Entra group membership; retain unrelated scopes and memberships.
+- Ordinary scoped group revocation: revoke the targeted SQL assignment first, then remove only the corresponding scoped Entra group membership; retain unrelated scopes/memberships. System-group Admin ends through current membership/configuration/disablement, not a personal assignment transition.
 - Delegated revocation: revoke only the targeted SQL assignment and retain unrelated scopes and memberships.
 - Role change: revoke the old assignment, complete source-specific group changes when applicable, then activate the replacement assignment.
 - Partial failures remain denied. Rerunning the operation converges by idempotency key.
@@ -399,8 +528,8 @@ The audit endpoint authenticates the actor, derives immutable actor identity fro
 
 ## Migration and Backfill
 
-1. Add nullable Entra fields to `Users`; add `AuthenticationProvider`, `IsActive`, and `AuthorizationVersion` with safe defaults. Retain legacy role/department fields for simple mode only.
-2. Backfill all existing rows to `AuthenticationProvider=simple` and `IsActive=true` without changing credentials or IDs.
+1. Add missing nullable Entra fields, provider, activation and version columns only through guarded additive migrations. Preserve existing provider, identifiers, explicit disablement and versions on populated installations.
+2. Only previously local rows lacking provider metadata receive the initial `simple` backfill. Never reset existing `IsActive=false` or convert already Entra-linked rows to simple on rerun.
 3. Make `PasswordHash` nullable only after the provider constraint exists.
 4. Replace the global username unique index with a simple-provider filtered unique index.
 5. Create `Organizations`, `Departments`, `OrganizationMemberships`, `DepartmentMemberships`, `RoleGroupMappings`, and `RoleAssignments` with equivalent Azure SQL and SQLite definitions.
@@ -409,4 +538,7 @@ The audit endpoint authenticates the actor, derives immutable actor identity fro
 8. Add nullable `DefaultDepartmentMembershipId` and the department-membership candidate key. Backfill active organization memberships only when exactly one valid active department membership exists; stop readiness for zero or multiple candidates and require explicit operator selection.
 9. After backfill validation, add the composite default foreign key and enforce the active aggregate invariant in both persistence implementations. Existing SQLite databases use a guarded table rebuild where required.
 10. Add matching EF Core entities/migration and Stack A repositories; retain guarded SQL schema updates for shared bootstrap.
-11. Do not convert existing simple users into Entra memberships automatically. A validated Entra sign-in may create a pending profile, while memberships/defaults/assignments are provisioned only by the documented aggregate or seed flows.
+11. Do not convert existing simple users into Entra identities. Ordinary validated Entra sign-in creates a pending profile; verified system-group first access automatically converges required personal context without a manual aggregate command or personal Admin assignment.
+12. Add configuration, transition, receipt/provenance and mapping-purpose structures with equivalent SQL/SQLite uniqueness, lease/version and referential-integrity rules; include EF migration/readiness checks and Stack A `StorageProvider` wiring.
+13. Inventory legacy global application/SQL grants before transition, stage a candidate, verify replacement access, commit generation, then revoke only replaced application authority and obsolete deployment-owned SQL grants. Preserve workloads/scoped roles/independent permissions.
+14. Qualify bootstrap/migration schema explicitly and use `AUTHORIZATION dbo` for group-member DDL; do not require pre-created individual SQL users. Validate fresh SQL connections independently of application readiness.

@@ -23,6 +23,7 @@ function rowToAssignment(row: any): RoleAssignment {
     assignmentId: row.Id, userId: row.UserId, tenantId: row.TenantId, userObjectId: row.UserObjectId,
     role: row.Role, organizationId: row.OrganizationId ?? undefined, departmentId: row.DepartmentId ?? undefined,
     roleGroupMappingId: row.RoleGroupMappingId ?? undefined, source: row.Source, status: row.Status,
+    managementSource: row.ManagementSource ?? undefined, managedTransitionId: row.ManagedTransitionId ?? undefined,
     effectiveAt: row.EffectiveAt?.toISOString?.() ?? row.EffectiveAt, revokedAt: row.RevokedAt?.toISOString?.() ?? row.RevokedAt ?? undefined,
     createdAt: row.CreatedAt?.toISOString?.() ?? row.CreatedAt, updatedAt: row.UpdatedAt?.toISOString?.() ?? row.UpdatedAt, updatedBy: row.UpdatedBy,
   }

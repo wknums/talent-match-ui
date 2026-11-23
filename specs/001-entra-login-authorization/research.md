@@ -1,193 +1,175 @@
-# Research: Entra Login and Authorization
+# Research: Entra Login and Group Administration
 
-## Decision 1: Use SPA Authorization Code with PKCE and a Shared API Registration
+**Updated**: 2026-10-30. Controlling policy: [spec.md](spec.md), especially FR-052–FR-066.
+**Status**: Decisions resolved; design, not implemented behavior. Sources are current official documentation consulted for this refresh; no tenant/resource values were queried.
 
-**Decision**: Register one single-tenant protected API and two public SPA clients, one for Stack A and one for Stack B. Define one delegated API scope (`access_as_user`) and the optional app-role values `admin`, `organization_admin`, `recruiter`, and `business_panel` on the API registration. Stack A uses MSAL Browser/MSAL React; Stack B uses Blazor WebAssembly MSAL. Both APIs validate bearer access tokens issued for the shared API.
+## 1. Current-code baseline
 
-**Rationale**: Both clients execute in the browser and cannot protect a client secret. Authorization code with PKCE is the recommended SPA flow. API roles support operator-managed group and bootstrap assignments, while application-managed delegated assignments remain in shared SQL so Organization Admins need no directory privileges.
+| Evidence | Finding and required change |
+| --- | --- |
+| `server/services/entra-token.ts`, `authorization.ts` | Token roles/groups and per-user SQL assignments currently drive authority; overage is denied and token age is limited. Add current directory proof and a separate group-global path without requiring a personal assignment. |
+| `server/storage/repos/role-assignment-repo.ts`, shared schemas | User assignment queries and group mappings are separate. Add one shared authority configuration and transition/provenance model; do not materialize group Admin as independent per-user grants. |
+| `src/App.tsx`, `src/lib/auth.ts`, `server/middleware/rbac.ts`, route role checks | Literal role and compatibility paths need a complete capability inventory so derived Admin is not restricted to seeded organizations. |
+| `dotnet/src/Application/Authorization/ResolveUserAuthorizationQuery.cs` | Group mappings require role/group token claims; bootstrap requires Admin role. Add equivalent Graph proof, automatic context and group-only precedence. |
+| `dotnet/src/Web.Server/Program.cs`, `Middleware/EntraApplicationAuthorizationMiddleware.cs` | Register options, evidence adapter and use cases through existing DI/middleware, not only new uncalled helpers. |
+| `infra/scripts/lib/common.sh` | Exports individual bootstrap input and currently requires it for Entra. Introduce exclusive group/individual validation and propagate the group throughout all roots/runtimes. |
+| `infra/terraform/modules/foundation/entra/main.tf` | Manages direct individual bootstrap app-role assignment; reused resources are read rather than automatically reconciled. Stage/adopt group binding and manifest settings; suppress individual assignment in group mode. |
+| `infra/terraform/modules/foundation/sql/main.tf` | `reuse=true` selects server/database data sources and creates no managed server. Updating the managed server's administrator block alone cannot migrate reuse. |
+| `infra/scripts/deploy.sh`, `sync-deployment-profile.mjs` | Shared outputs/profile persistence and workload SQL bootstrap exist, but no complete administration transition protocol. Integrate all phases into normal deployment and protect selected group input from stale output overwrite. |
+| `infra/scripts/seed-entra-admin.sh`, `seed-entra-admin-data.mjs` | Individual-only checks/seed and direct Admin assignment must gain a distinct group path. The seed already explicitly selects nondefault user properties. |
+| `infra/scripts/manage-entra-role.sh::validate_user` | **Known bug**: `az ad user show --id` then reads `accountEnabled`/`userType` absent from the default projection. Use Graph `GET /users/{id}?$select=id,accountEnabled,userType,userPrincipalName,displayName,mail` (as seed does); `--query` alone is not server-side selection. |
+| `infra/scripts/bootstrap-sql-entra-users.mjs` | Uses `DefaultAzureCredential`, implicit schema ownership and workload grants. Human bootstrap must select/check the interactive identity explicitly and qualify schema ownership; preserve workload provisioning as a separate path. |
 
-**Alternatives considered**:
+These are implementation gaps, not completed amendment tasks. Current tests provide Vitest authorization/parity fixtures, .NET authorization tests and Bash reuse/deployment-profile fixtures to extend.
 
-- Server-side OpenID Connect sessions: rejected because the two SPA stacks already call APIs and would retain different session architectures.
-- One registration for clients and API: rejected because separate clients permit independent redirect URIs and an API-side `azp` allowlist.
-- Implicit flow: rejected because Microsoft recommends authorization code with PKCE for SPAs.
+## 2. Token emission is useful, but not proof
 
-## Decision 2: Support Operator Groups and Application-Managed Delegation
+**Decision**: Normal deployment reconciles the shared API registration's `groupMembershipClaims=ApplicationGroup`, immutable group object-ID format, and configured group's enterprise-app Admin binding. Preserve existing non-admin role groups and app roles. Reused registrations receive the same verified reconciliation rather than an undocumented portal instruction. Validate group-assignment licensing/tenant policy and any assignment-required sign-in gate on each included client/resource. If an included SPA service principal requires assignment, reconcile the same group's application-access binding there as well, without disabling assignment-required or creating per-member grants.
 
-**Decision**: Do not require enterprise-application assignment merely to authenticate; every tenant user may establish an identity profile, but unassigned users remain denied by shared SQL. Platform operators may assign tenant-local security groups to API app roles and map group object IDs to scopes. Application-wide Admins and Organization Admins may instead create audited delegated SQL assignments, with Organization Admin operations constrained to their own organization. Group-based enterprise-application assignment requires Microsoft Entra ID P1 or P2; delegated assignment does not.
+**Rationale**: `SecurityGroup`/`All` claims can contain nested groups; app-assigned group emission narrows claims but does not prove current eligibility, account status or the absence of prohibited co-members. JWT group emission has a 200-group limit. Group claims and role claims remain stale until tokens change. [S1, S2]
 
-**Rationale**: Requiring a new Entra group/app-role change for every scoped assignment would prevent Organization Admins from administering roles without runtime Graph permissions. The hybrid model preserves centrally managed groups while allowing least-privileged in-app delegation. Tenant validation plus default-deny SQL authorization means allowing tenant users to authenticate does not grant protected access.
+**Alternatives considered**: Trust `groups` as direct proof; grant each user Admin; disable assignment-required blindly; rely on manual portal settings. All fail policy, lifecycle or deployment-repeatability requirements. `SecurityGroup` is a supported legacy format but cannot be the authoritative proof.
 
-Microsoft's application-RBAC guidance explicitly supports custom datastores for role information and requires applications to retrieve and secure that role state themselves. Microsoft's enterprise-application guidance confirms that when user assignment is not required, users may authenticate to the application; this plan intentionally separates that authentication permission from protected application access, which remains denied until shared SQL has valid memberships and an applicable assignment.
+## 3. Complete direct-user proof, including mixed prohibited members
 
-**Alternatives considered**:
+**Decision**: Use a server-side Graph REST v1.0 adapter:
 
-- Raw group claims as role names: rejected because group identifiers are tenant-specific and token overage is harder to handle.
-- Group-only role assignment: rejected because Organization Admins would need broad Graph permissions or operator intervention for each change.
-- Runtime Graph mutation from the APIs: rejected because it would require elevated delegated/application permissions and make directory availability part of the role-management path.
-- Nested groups: rejected because enterprise-app group assignment does not cascade nested membership reliably.
-- Runtime Microsoft Graph membership queries: rejected because request paths should not require directory-wide Graph permissions or Graph availability.
+1. Read the selected group's immutable ID and security/group-type metadata in the configured tenant.
+2. Enumerate **uncast** `/groups/{id}/members`, following every trusted Graph `@odata.nextLink`. Do not filter away groups/devices/service principals before validating their types.
+3. Reject nested groups, guests and every non-user member, even if other members qualify. Resolve each user's `id,accountEnabled,userType` explicitly; require `accountEnabled=true` and `userType=Member` for entitlement. Disabled direct users do not qualify; require at least one eligible member. Use ordinary uncast paged reads, not advanced indexed search/filter/count queries with `ConsistencyLevel: eventual` as current positive proof.
+4. Graph documents a v1.0 direct-members **service-principal omission**. Cross-check a complete uncast `/groups/{id}/transitiveMembers` result as a veto: reject every non-user and any unexplained difference from the direct user set. Never grant from transitive results. Direct nested-group detection already rejects nesting. This avoids beta dependence and the bounded `$expand` workaround. Prove service-principal-only and mixed cases against the platform before release.
+5. Reject partial/limited-information results when required type or eligibility cannot be established. Follow all pages, reject foreign-host continuation URLs, and retry a racing/inconsistent snapshot within a bounded time; if no coherent complete result is obtained, deny.
 
-## Decision 3: Keep Role Scope and Revocation State in Shared SQL
+**Rationale**: Direct versus transitive is a relationship property, not a token role. A user-only cast or first page silently accepts prohibited mixed groups. The documented direct-list bug makes a naive “all returned objects were users” proof unsafe. [S3, S4, S5]
 
-**Decision**: Extend `Users` with identity-provider, immutable tenant/object identifiers, and status fields. Normalize `Organizations` and organization-owned `Departments`; add many-to-many organization/department memberships, ID-based job scope, `RoleGroupMappings`, and many-per-user scoped `RoleAssignments`. Group assignments require matching token/group claims; delegated assignments require validated identity, active memberships, an audited SQL assignment, and resource scope. Bootstrap remains a direct global Admin assignment but also receives initial organization/department memberships.
+**Alternatives considered**: `checkMemberGroups`/`getMemberGroups` or token claims (transitive); beta direct listing (production support risk); `$expand=members` alone (collection completeness/pagination limits); a filtered user count (hides non-users). None is the sole proof.
 
-**Rationale**: Organization and department names are mutable and currently free text, so IDs and foreign keys are required to prove that memberships, jobs, and assignments share the same parent organization. Multiple assignment rows let one user hold different authority in different organizations without cross-scope elevation. Shared tables preserve Stack A/Stack B parity and immediate revocation.
+**Acceptance risk, not a policy question**: Directory APIs are not one atomic snapshot. Completeness, cross-check behavior and convergence must be demonstrated; an unavailable/ambiguous API must deny rather than weaken policy.
 
-**Alternatives considered**:
+## 4. Least-privilege permission boundaries
 
-- Treat the token as the only authorization store: rejected because recruiter organization/department scope is not represented and revocation timing is not application-controlled.
-- Store role or scope only in `Users`: rejected because one row cannot model multi-organization membership or scoped assignment history.
-- Continue free-text job organization/department fields: rejected because strings cannot enforce organization ownership or prevent mismatched pairs.
-- Separate authorization databases per stack: rejected because the constitution requires a shared data model and parity.
+**Decision (explicitly amended 2026-11-06)**: Runtime verification uses application
+`GroupMember.Read.All`, `User.Read.All` and `Application.Read.All` for the selected
+API verification runtime principal(s), accessed with their managed identities.
+`Application.Read.All` is the documented least-privileged application permission for
+resource service-principal `appRoleAssignedTo` reads. Complete paging and exact
+principal ID/type, resource ID and enabled Admin role definition are required.
+Assignment replication delays prevent instantaneous removal guarantees; evidence
+expires from collection start and errors/partial reads fail closed. The user route
+requiring `Directory.Read.All` and returning group-derived grants is not used.
+This approval covers design/code/configuration only, not live consent or grants.
+User basic-read alone is insufficient for `accountEnabled`. Do not grant directory
+write permissions to runtime or reads to ordinary users, Organization Admins or
+M365 source identities. Hidden/restricted membership fails with an operator action;
+never silently add `Member.Read.Hidden` or `Directory.Read.All`.
 
-## Decision 4: Enforce a 15-Minute Authorization Freshness Window
+**Rationale**: Graph can return `200` with only object ID/type and null properties for objects the caller cannot fully read. Explicit `$select` and non-null validation are necessary in both runtime and operator tools. [S3, S5, S6]
 
-**Decision**: APIs reject otherwise valid access tokens whose `iat` is more than 15 minutes old, allowing a small clock-skew tolerance. Browser clients silently request a fresh API token and retry once. Role changes and revocations performed through the operator workflow update SQL before changing Entra membership; identity disablement is bounded by the token-age check because a disabled identity cannot refresh successfully.
+**Alternatives considered**: Browser Graph calls, delegated admin credentials in the server, or broad `Directory.Read.All` by default. These broaden privilege and mix operator/user responsibilities.
 
-**Rationale**: Standard Entra access-token lifetime can exceed the specification's 15-minute revocation objective. Application-controlled token age plus immediate SQL deny state meets the objective without runtime Graph calls.
+Deployment permissions are separate: group/user read, application manifest/service-principal assignment management, consent authority for Graph application roles, and Azure SQL administrator child read/write at the selected server scope. `AppRoleAssignment.ReadWrite.All` and appropriate application read/write permissions require separately approved operator consent/ownership. Azure Contributor is not Graph consent or SQL data-plane authority. Exact active operator privileges must be preflighted; an app Admin does not acquire them.
 
-**Alternatives considered**:
+## 5. Strict group-only global authority
 
-- Accept the normal token lifetime: rejected because it cannot meet the 15-minute requirement.
-- Configure tenant-wide token lifetime policy: rejected because it broadens tenant impact and may require licensing or policy privileges unavailable to the app team.
-- Query Graph on every request: rejected for latency, availability, and least-privilege reasons.
+**Decision**: A populated desired group selects a validated group transition, never fallback. Once committed, only fresh eligible membership in that exact group can derive global Admin. Ignore historical global bootstrap/group/user rows, cached `Users.Role`, direct Admin app-role claims and old individual configuration. Retire obsolete global bindings after verified promotion. Preserve independently valid scoped grants.
 
-## Decision 5: Use a Fail-Closed, Idempotent Bootstrap Seed
+**Rationale**: Removing a group member does not remove a separate direct app-role assignment. Runtime precedence must already be strict even if external cleanup is interrupted. [S1, S7]
 
-**Decision**: Implement a Bash wrapper with `check` and `apply` modes and a TypeScript storage CLI. The wrapper loads the active environment definition file, validates the active tenant and subscription, reads the selected Azure SQL logical server's Microsoft Entra administrator, confirms its object ID matches `ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID`, and confirms it is a tenant member user. It then ensures one direct Admin app-role assignment through Microsoft Graph and transactionally upserts the initial organization/department, both memberships, one active bootstrap `RoleAssignment`, and audit events through the storage abstraction.
+**Alternatives considered**: Keep the old individual as break glass; authorize on role claim OR group; copy derived Admin into a personal active assignment. All violate the confirmed sole-authority policy.
 
-**Rationale**: Microsoft documents that the Azure SQL Microsoft Entra administrator enters every user database as `dbo`/`db_owner`. Verifying the ARM administrator property is therefore a deterministic owner check. Graph and SQL cannot share a transaction, so the safe order is identity verification, idempotent Graph assignment, then SQL activation. A partial failure leaves application access denied until a rerun converges.
+The pending transition is distinct from committed production configuration. Candidate readiness evaluation cannot grant business API access. Previous committed application authority remains only until verified promotion, not as a grace period after group activation.
 
-**Alternatives considered**:
+## 6. Automatic personal context and global capability parity
 
-- Infer application Admin from database ownership at request time: rejected because database authority must not imply application authority.
-- Seed a shared password admin: rejected because Entra mode forbids local-password fallback.
-- Terraform-only user assignment: rejected because reused SQL resources still require runtime owner verification and an auditable shared-database assignment.
-- App-startup seed: rejected because every replica would need directory permissions and startup failures could affect availability.
+**Decision**: After verified group proof, transactionally upsert the profile and minimum required initial organization/department/default context without a personal Admin row. Do not reactivate an explicitly disabled application identity. Preserve valid existing defaults and unrelated memberships; explicitly converge missing/invalid context to the configured bootstrap context, never an arbitrary first department. Recheck user/configuration version before commit.
 
-## Decision 6: Guard Every Azure Operation with the Environment Context
+**Rationale**: Existing resolvers validate memberships/defaults before authorization. Adding a group claim without this use case leaves new members denied. Personal context selects an initial workspace, not the boundary of global Admin.
 
-**Decision**: Add `validate_azure_context` to `infra/scripts/lib/common.sh`. After loading the active environment definition file, compare `az account show` tenant and subscription values byte-for-byte with `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID`, stripping Windows carriage returns. Terraform providers receive both identifiers explicitly. Seed and deployment scripts stop before discovery or mutation on mismatch.
+**Alternatives considered**: Require a prior denied profile and manual onboarding for members; require a SQL role per member; bypass all referential-integrity checks. None satisfies automatic onboarding or data integrity.
 
-**Rationale**: The current deployment wrapper exports the subscription to Terraform but does not verify the active Azure CLI tenant or subscription. The user has moved tenants, so implicit CLI context is unsafe.
+Inventory API, middleware, compatibility role projection and React/Blazor visibility together. `globalRole=admin` must cover every existing individual-admin capability, including operational/system settings, not merely jobs. A removed member may retain a recruiter/Organization Admin role only in its independent valid scope.
 
-**Alternatives considered**:
+## 7. Revocation is server authorization, not token-age magic
 
-- Call `az account set` silently: rejected because it can hide an unintended login and does not prove tenant access.
-- Trust Terraform provider defaults: rejected because defaults can use stale local credentials or a different subscription.
+**Decision**: Directory evidence TTL is at most 5 minutes from collection start, keyed by tenant/group/configuration generation/user and never sliding. Re-read local disablement, scoped assignments and committed configuration on protected operations. Graph failure/partial data cannot renew evidence; no expired allow or stale-on-error. Token freshness remains a defense, not membership proof. UI refreshes its context and handles denied actions consistently.
 
-## Decision 7: Provision or Reuse Entra Resources in Shared Terraform State
+**Rationale**: Default access-token lifetime and token refresh do not provide a direct-membership or enabled-status guarantee. Custom APIs cannot simply claim Entra CAE semantics. Effective authoritative removal/disablement must block new application operations within 15 minutes across both stacks. [S2, S8]
 
-**Decision**: Add an `azuread` provider pinned to `AZURE_TENANT_ID` and a shared `foundation/entra` module. It creates or accepts existing IDs for the API app/service principal, Stack A SPA, Stack B SPA, four app roles, API scope, and optional baseline role groups. App-role UUIDs remain stable. Runtime app settings contain only tenant, client, audience, scope, group identifiers, and `APP_AUTH_MODE`; no browser secret is created. The enterprise application remains tenant-only but does not require an Entra assignment before sign-in because SQL authorization remains default-deny.
+**Alternatives considered**: Token-only 15-minute age check, sliding cache, persisted Admin label, or mandatory tenant-wide token-lifetime policy. None independently meets this application requirement. No token-lifetime-policy change is needed for the selected design.
 
-**Rationale**: Both stacks depend on one tenant authorization contract, so these resources belong in shared state. Reuse inputs support the new tenant if administrators pre-create resources due to permission or policy constraints.
+Directory propagation and throttling remain operational dependencies: acceptance measures from effective authoritative change; on unreadable/expired evidence deny rather than promise availability. Application identity disablement takes effect on the next protected evaluation.
 
-**Alternatives considered**:
+## 8. SQL group administrator and schema ownership
 
-- Portal-only setup: rejected because it is difficult to reproduce and audit.
-- Bicep: rejected because the constitution mandates Terraform and Bash.
-- Client secrets for SPAs: rejected because public browser clients cannot keep secrets.
+**Decision**: Select the same group in the SQL logical server's single Entra administrator slot. Each eligible member connects as self using an explicitly selected interactive credential and fresh SQL token/connection. Validate tenant, object and selected server before bootstrap. No per-member SQL user or application-role pre-provisioning is required. Qualify objects in the application schema and create it with explicit `AUTHORIZATION dbo`; EF migrations/bootstrap must not rely on an implicit user's default schema.
 
-## Decision 8: Preserve Simple Mode Only for Explicit Local Development
+**Rationale**: Entra group administration enables members to administer SQL. Azure SQL does not create implicit per-user principals for group logins; implicit object/schema ownership can fail. The server Entra admin can create a database through T-SQL in `master`, whereas ARM database creation requires separate Azure RBAC. [S9, S10, S11]
 
-**Decision**: Introduce `APP_AUTH_MODE=simple|entra`, separate from outbound `AWR_AUTH_MODE`. In Entra mode, password login, change/reset endpoints, user password administration, and default-admin initialization are unavailable. Simple mode continues to use existing local records and never accepts Entra authorization data as fallback.
+**Alternatives considered**: Individual users/`db_owner` records per member, shared SQL password, original-admin impersonation, or treating SQL ownership as application Admin. Rejected.
 
-**Rationale**: `AWR_AUTH_MODE` secures calls to AWReason and must not be repurposed for application-user authentication. An explicit switch preserves current local workflows without weakening cloud behavior.
+Verify database creation only on the approved acceptance target; in populated environments initialize/migrate the existing DB without destructive probes. Verify actual schema/seed convergence and runtime workload identity access.
 
-**Alternatives considered**:
+## 9. SQL reader permissions and revocation limits
 
-- Remove simple mode entirely: rejected because the specification preserves explicitly local development.
-- Automatically fall back when Entra fails: rejected because identity-provider failure must fail closed.
+**Decision**: Keep runtime app identities, SQL server directory-resolution identity and human administrator paths distinct. For service-principal-driven `CREATE USER ... FROM EXTERNAL PROVIDER`, grant the SQL server identity only the required Graph read permissions for principal types resolved (e.g. `Application.Read.All` for workload applications, `User.Read.All`/`GroupMember.Read.All` when those are required), rather than blanket Directory Readers. Granting these permissions needs separate directory consent authority. [S10]
 
-## Decision 9: Reuse the Existing Immutable Audit Stream
+**Rationale**: Directory permissions used by Azure SQL to resolve external principals do not become app roles or Azure RBAC. Human interactive bootstrap must not silently use `DefaultAzureCredential`'s workload/environment credential.
 
-**Decision**: Record login success/denial, logout, stale token, missing/conflicting role, unmapped scope, organization/department changes, membership changes, assignment activation/revocation, and seed outcomes in `ProcessingEvents`. Use immutable tenant/object IDs for actor and subject identifiers, include organization/department IDs and a correlation ID, and exclude tokens, credentials, and raw claims.
+**Alternatives considered**: Reuse the M365 connector's delegated access; make all members directory readers; infer SQL grants from subscription ownership. Rejected.
 
-**Rationale**: The existing shared audit table already satisfies the constitution's immutable ledger requirement and avoids another event store.
+**Limit**: The ≤15-minute application deadline is not a guarantee of SQL token-cache or existing-session revocation. Administrator replacement removes the old designation, not independently managed database grants. Verify fresh-login behavior and record any independently retained SQL permissions/session caveats. Never report that all old SQL sessions were killed merely because the administrator changed. [S9, S12]
 
-**Alternatives considered**:
+## 10. Adopt reused administration without resource replacement
 
-- Authentication logs only in App Service: rejected because role changes and seed events must be queryable with application audit history.
-- Store complete token claims: rejected because it unnecessarily retains sensitive identity data and reusable security material.
+**Decision**: Preserve managed/reused resource ownership. Managed server administrator remains Terraform-owned; reused server stays a data source while Bash explicitly reads, journals and updates only its `administrators/ActiveDirectory` child via the supported Azure API/CLI. Do not import the parent server or database, change authentication mode, or recreate registrations. Detect competing drift; resume from actual read-back state.
 
-## Decision 10: Resolve the Role Hierarchy Per Resource Scope
+**Rationale**: Current reuse data sources cannot enforce the changed administrator. Azure's administrator create/update operation is the scoped control-plane interface. [S11, S13]
 
-**Decision**: Model application-wide Admin as global, Organization Admin as one-organization management, Recruiter as one organization/department, and Analytics Viewer as read-only organization or organization/department access. A user may hold several assignments. For each request, validate the job's organization/department foreign-key pair, filter assignments to that scope, and apply the highest matching authority without merging authority across organizations.
+**Alternatives considered**: Change only `SQL_AAD_ADMIN_OBJECT_ID`; assume data-source read changes Azure; import the entire populated server; mix unmanaged writes with Terraform ownership of the same administrator. All are incomplete or unsafe.
 
-**Rationale**: A single tenant-wide role cannot represent a user who administers one organization and recruits for another. Per-resource resolution preserves least privilege while allowing legitimate multi-organization membership.
+The normal deploy wrapper owns reconciliation, not a separate undocumented portal command. Group input propagates through `common.sh`, shared variables/module, both stack root/module app settings, Node/.NET options, and profile synchronization. Preserve the authoritative selection through output write-back; do not persist a stale individual over it.
 
-**Alternatives considered**:
+## 11. Recoverable cutover, grant provenance and concurrency
 
-- Collapse assignments to the user's highest role globally: rejected because Organization Admin would become cross-organization Admin.
-- Duplicate department names as scope keys: rejected because departments are specific to an organization and names can collide.
-- Permit department reparenting: rejected because it silently changes the authorization boundary for jobs, memberships, and roles.
+**Decision**: Use a durable transition journal, before-image, lease/fencing token, authority generation and per-plane receipts. Before the application DB is available, retain the minimal journal in the deployment's protected durable state location with exclusive locking; mirror/reconcile it into SQL once reachable. Stop if that durable location is unavailable. No token/credential is journaled.
 
-## Decision 11: Discover Entra Profiles Through Validated Sign-In Before Onboarding
+Order: preflight → prepare compatible runtimes/schema/candidate → SQL administrator switch → member self-verification of SQL and candidate resolver on all stacks → committed authority CAS → retirement → final read-back. The single SQL administrator slot cannot provide simultaneous old/new designation; SQL switch failures require honest partial-state reporting and an authorized control-plane recovery path.
 
-**Decision**: When a configured-tenant user presents a valid TalentMatch API token but has no application assignment, each API may idempotently create or refresh an Entra profile in a pending-access state before returning `403 assignment_missing`. Entra Access Management lists and mutates only these tenant-verified profiles. Administrators cannot stage arbitrary object IDs, and ordinary onboarding does not call Microsoft Graph.
+**Rationale**: Graph, ARM, SQL and application deployment do not share an atomic transaction. A journal distinguishes desired intent from actual completed changes and prevents false success or accidental restoration on rerun.
 
-**Rationale**: The immutable object ID proves identity only when it arrives in a token whose signature, issuer, tenant, audience, client, scope, lifetime, and freshness have all been validated. Accepting a caller-supplied UUID without Graph would not prove that the object exists in the configured tenant. First-sign-in discovery preserves the no-runtime-Graph design and gives administrators a safe in-application target without granting protected access.
+**Alternatives considered**: Retire first; auto-rollback on any error; blanket delete grants by user name; hold a SQL transaction across interactive login/Graph calls. Rejected.
 
-**Alternatives considered**:
+Inventory/provenance identifies which global application assignments are replaced and which SQL grants deployment owns. Treat ambiguous SQL ownership as a blocking retirement item requiring explicit operator classification through the documented tool; never guess or delete independently managed permission. A rollback is a new, explicit environment selection and validated transition, not automatic fallback. Additive schemas/history remain intact.
 
-- Accept any administrator-entered object ID: rejected because tenant membership and object existence would be unverified.
-- Query Microsoft Graph during every onboarding operation: rejected because it introduces elevated directory permissions, another runtime dependency, and a broader failure surface.
-- Require operators to run the CLI for every new profile: rejected because it does not satisfy the in-application administration requirement.
-- Grant temporary protected access on first sign-in: rejected because authentication must remain distinct from authorization and default deny.
+Per-member verification includes full eligibility projection for every enumerated member and self-authenticated receipts, never impersonation. At least one live SQL/application receipt gates cutover; acceptance requires two members and a newly added third member without redeployment.
 
-## Decision 12: Mutate One Organization Access Aggregate Transactionally
+## 12. Retained baseline design
 
-**Decision**: Add one access-management application service and one aggregate repository implementation per API. A single serializable transaction converges the target profile, organization membership, department memberships, explicit default, delegated role assignments, optimistic `AuthorizationVersion`, and success audit event. Actor authority is re-read inside the transaction. Equivalent retries return the existing result; a stale version with a different desired state returns `409`.
+**Decision**: Keep single-tenant SPA authorization code + PKCE, one protected API and existing public clients; reject ID/Graph tokens at the product API. Keep application-managed scoped delegation, one serializable organization-access aggregate, optimistic `AuthorizationVersion`, membership-default pointer/composite FK, immutable audits, simple-mode isolation and shell-owned Stack B navigation.
 
-**Rationale**: Current repositories commit individual user, membership, assignment, and audit changes independently, so composing them can expose partial authorization. A target-organization aggregate is the smallest transaction boundary that can satisfy atomic onboarding while preserving unrelated organizations and centrally managed group/bootstrap assignments. Version checking prevents a confirmed UI change from silently overwriting a concurrent administrator.
+**Rationale**: FR-001–FR-051 remain applicable. Ordinary users enter as validated denied pending profiles; admin-entered IDs do not stage identities. Scoped UI onboarding needs no user directory privilege. Navigation changes only after audit persistence, retains browser-session desktop preference, and uses a transient compact overlay without remounting routed content.
 
-**Alternatives considered**:
+**Alternatives considered**: Replace the authorization model, redesign navigation, or reuse source-connector credentials. No amendment requirement justifies these changes.
 
-- Compose existing independently committing repositories: rejected because rollback cannot cover the whole onboarding operation.
-- Use a distributed transaction across Microsoft Graph and SQL: rejected because ordinary delegated onboarding changes only application data and must not require Graph.
-- Replace every organization for a user in one command: rejected because Organization Admins may mutate only their own scope and unrelated access must remain unchanged.
-- Blind last-write-wins updates: rejected because concurrent administrators could silently revoke or replace each other's intended access.
+## Official sources
 
-## Decision 13: Store the Default as an Organization-Membership Pointer
+| ID | Source and controlling fact |
+| --- | --- |
+| S1 | [Entra group claims](https://learn.microsoft.com/en-us/entra/identity/hybrid/connect/how-to-connect-fed-group-claims): nested semantics, app-assigned groups and emission limits. |
+| S2 | [Access-token claims](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference): API token evidence, groups/overage and lifetime claims. |
+| S3 | [List direct group members](https://learn.microsoft.com/en-us/graph/api/group-list-members?view=graph-rest-1.0): nontransitive listing, limited information, hidden membership and service-principal omission. |
+| S4 | [List transitive members](https://learn.microsoft.com/en-us/graph/api/group-list-transitivemembers?view=graph-rest-1.0): paged, uncast object enumeration; used only as a prohibited-member veto. |
+| S5 | [Graph permissions overview](https://learn.microsoft.com/en-us/graph/permissions-overview): limited-information results and permission separation. |
+| S6 | [Get user](https://learn.microsoft.com/en-us/graph/api/user-get?view=graph-rest-1.0) and [user properties](https://learn.microsoft.com/en-us/graph/api/resources/user?view=graph-rest-1.0): explicit selection and application read permissions. |
+| S7 | [Assign app roles](https://learn.microsoft.com/en-us/entra/identity-platform/howto-add-app-roles-in-apps): role assignments are separate from membership; claims do not replace application policy. |
+| S8 | [Continuous access evaluation](https://learn.microsoft.com/en-us/entra/identity/conditional-access/concept-continuous-access-evaluation): do not infer custom-API/session guarantees. |
+| S9 | [Azure SQL Entra overview](https://learn.microsoft.com/en-us/azure/azure-sql/database/authentication-aad-overview?view=azuresql): group authentication, implicit-user/schema and group-count limitations. |
+| S10 | [Service principals with Azure SQL](https://learn.microsoft.com/en-us/azure/azure-sql/database/authentication-aad-service-principal?view=azuresql): server identity directory permissions and principal creation. |
+| S11 | [Configure SQL Entra authentication](https://learn.microsoft.com/en-us/azure/azure-sql/database/authentication-aad-configure?view=azuresql): selected administrator, permissions and administrator-name collisions. |
+| S12 | [Azure SQL authorization](https://learn.microsoft.com/en-us/azure/azure-sql/database/logins-create-manage?view=azuresql): SQL principals, roles and independent permissions. |
+| S13 | [Server Entra administrator create/update](https://learn.microsoft.com/en-us/rest/api/sql/server-azure-ad-administrators/create-or-update?view=rest-sql-2023-08-01): narrowly scoped administrator adoption/update. |
+| S14 | [List resource app-role assignments](https://learn.microsoft.com/en-us/graph/api/serviceprincipal-list-approleassignedto?view=graph-rest-1.0): application `Application.Read.All`, direct principal/resource/role fields and documented replication delays. |
 
-**Decision**: Add `DefaultDepartmentMembershipId` to `OrganizationMembership`. It references `DepartmentMembership (Id, UserId, OrganizationId)` so the selected default must be one of the same user's department grants in that organization. Active organization memberships require one valid active default; revoked memberships may retain a historical pointer but cannot use it for authorization. API responses expose `defaultDepartmentId`, not the internal membership-row ID.
+## Resolved questions and residual gates
 
-**Rationale**: The default department is a navigation/context preference over an existing grant, not a grant itself. A scalar pointer on the organization membership naturally represents exactly one default and can be validated against the same user and organization. It also avoids two-row updates when changing a boolean default flag.
-
-**Alternatives considered**:
-
-- Store `DefaultDepartmentId` without referencing membership: rejected because the selected department could exist without being granted to the user.
-- Add a separate one-to-one preference table: rejected because it adds lifecycle and join complexity without another independent concept.
-- Add `IsDefault` to department memberships: rejected because a filtered unique index enforces at most one, not at least one, and changing defaults requires coordinated row updates.
-- Infer the first department by sort or creation order: rejected because ordering is not an explicit user/admin decision and can differ between stacks.
-
-## Decision 14: Make Administration Mode-Aware and Navigation Shell-Owned
-
-**Decision**: Keep password-oriented User Management and its endpoints available only in simple mode. In Entra mode, the same administration entry renders Entra Access Management for application Admins and authorized Organization Admins. In Stack B, `MainLayout` owns navigation state through a scoped service: desktop collapse preference is stored in `sessionStorage`, compact overlay state is transient, and the routed body remains mounted. Each authenticated user-triggered collapse or expansion records an immutable correlated audit outcome before state or preference changes; audit failure preserves the prior state and displays a visible notification. Dense and three-panel pages use content-aware reflow rather than hidden overflow.
-
-**Rationale**: Authentication mode is the controlling boundary for user lifecycle behavior; showing password controls in Entra mode is misleading and unsafe. Sidebar state must live above `NavMenu` to release the grid column on every route. Browser-session storage meets the specified lifetime, while separate compact state avoids restoring a blocking overlay after a viewport change. Keeping the body mounted preserves route and unsaved component state.
-
-**Alternatives considered**:
-
-- Add Entra controls beside password controls: rejected because Entra mode forbids local credential management and the workflows have different identity semantics.
-- Keep collapse state inside `NavMenu`: rejected because the parent layout would continue reserving sidebar width.
-- Persist one state bit in `localStorage`: rejected because it outlives the browser session and conflates desktop preference with compact overlay state.
-- Conditionally replace the routed body or reload on toggle: rejected because it discards unsaved inputs and route-local state.
-- Apply global `overflow-x: hidden`: rejected because it conceals clipping instead of making dense screens usable.
-
-## Azure Policy Discovery Result
-
-The read-only policy-assignment query for the subscription declared in the active environment definition file returned `403 AuthorizationFailed` for the planning-time Azure identity. This does not change the application design, but Azure implementation and deployment are blocked until an operator authenticates to the declared tenant/subscription with at least Reader access and reruns policy discovery. No resource changes were attempted.
-
-## Primary References
-
-- [Authentication flows supported in MSAL](https://learn.microsoft.com/entra/msal/msal-authentication-flows)
-- [Role-based access control for application developers](https://learn.microsoft.com/entra/identity-platform/custom-rbac-for-developers)
-- [Manage access to an application](https://learn.microsoft.com/entra/identity/enterprise-apps/what-is-access-management)
-- [Single-page application: Call a web API](https://learn.microsoft.com/entra/identity-platform/scenario-spa-call-api)
-- [Add app roles and receive them in the token](https://learn.microsoft.com/entra/identity-platform/howto-add-app-roles-in-apps)
-- [Configure group claims and app roles in tokens](https://learn.microsoft.com/security/zero-trust/develop/configure-tokens-group-claims-app-roles)
-- [Secure applications and APIs by validating claims](https://learn.microsoft.com/entra/identity-platform/claims-validation)
-- [ASP.NET Core Blazor WebAssembly with Microsoft Entra groups and roles](https://learn.microsoft.com/aspnet/core/blazor/security/webassembly/microsoft-entra-id-groups-and-roles?view=aspnetcore-10.0)
-- [Microsoft Entra authentication for Azure SQL](https://learn.microsoft.com/azure/azure-sql/database/authentication-aad-overview?view=azuresql)
+All policy choices are specified; no user clarification is required. Implementation gates: consent/licensing and complete mixed-member reads; effective-change timing under throttling; explicit human SQL credential and schema ownership; durable checkpoint/lease support; actual per-stack deployment/version convergence; provenance classification and SQL fresh-session verification. Failure blocks readiness rather than weakening membership rules or restoring an individual.

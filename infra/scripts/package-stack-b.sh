@@ -44,6 +44,9 @@ for runtime_file in libcoreclr.so libhostfxr.so libhostpolicy.so System.Private.
     log_fatal "Self-contained publish is missing required runtime file: $runtime_file"
   fi
 done
+for authority_file in TalentMatch.Infrastructure.dll TalentMatch.Application.dll TalentMatch.Web.Server.dll; do
+  [[ -s "$ARTIFACT_DIR/$authority_file" ]] || log_fatal "Published shared authority component is missing: $authority_file"
+done
 if ! grep -q '"includedFrameworks"' "$ARTIFACT_DIR/TalentMatch.Web.Server.runtimeconfig.json"; then
   log_fatal "Published runtime configuration does not declare bundled frameworks."
 fi
@@ -63,7 +66,10 @@ cat > "$ARTIFACT_DIR/wwwroot/build-info.json" <<EOF
 {
   "version": "$BUILD_VERSION",
   "createdAtUtc": "$BUILD_CREATED_AT_UTC",
-  "source": "package-stack-b.sh"
+  "source": "package-stack-b.sh",
+  "administrationContract": "shared-authority-v1",
+  "candidateRuntimeVersion": "administration-candidate-v1",
+  "capabilityInventoryVersion": "admin-capabilities-v1"
 }
 EOF
 

@@ -16,6 +16,29 @@ public sealed class EntraAccessManagementTests
     private const string CorrelationId = "77777777-7777-4777-8777-777777777777";
 
     [Fact]
+    public async Task ComputedAdmin_ProofPassesUnchangedThroughScopedUseCase()
+    {
+        var repository = CreateRepository();
+        var proof = new AdministrationActorProof("synthetic-environment", "synthetic-sql", 3, 7,
+            "group", "system_group", DateTime.UtcNow.AddMinutes(3));
+        var admin = AdminActor() with { AdministrationProof = proof };
+        await new PutEntraOrganizationAccessCommandHandler(repository.Object).Handle(
+            new(admin, TargetObjectId, OrganizationId, PutRequest()), CancellationToken.None);
+        repository.Verify(x => x.PutOrganizationAccessAsync(
+            It.Is<AccessManagementActor>(actor => actor.GlobalAdmin && actor.AdministrationProof == proof),
+            TargetObjectId, OrganizationId, It.IsAny<PutEntraOrganizationAccess>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData("admin")]
+    [InlineData("unexpected")]
+    public void ScopedValidator_RejectsGlobalAndUnsupportedRoles(string role)
+    {
+        new PutEntraOrganizationAccessCommandValidator().Validate(new PutEntraOrganizationAccessCommand(
+            AdminActor(), TargetObjectId, OrganizationId, PutRequest(role, null))).IsValid.Should().BeFalse();
+    }
+
+    [Fact]
     public async Task ListAndDetail_DelegateActorFilteredReads()
     {
         var repository = CreateRepository();

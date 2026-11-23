@@ -29,10 +29,11 @@ fi
 `)
   chmodSync(azPath, 0o755)
 
-  const result = spawnSync('bash', ['-c', `source infra/scripts/lib/common.sh
+  const result = spawnSync(process.platform === 'win32' ? 'C:/Program Files/Git/bin/bash.exe' : 'bash', ['-c', `source infra/scripts/lib/common.sh
 AZURE_TENANT_ID="$EXPECTED_TENANT"
 AZURE_SUBSCRIPTION_ID="$EXPECTED_SUBSCRIPTION"
 validate_azure_context
+select_administration_principal
 `], {
     cwd: process.cwd(),
     encoding: 'utf8',
@@ -41,6 +42,7 @@ validate_azure_context
       PATH: `${directory}${delimiter}${process.env.PATH}`,
       EXPECTED_TENANT: '11111111-1111-1111-1111-111111111111',
       EXPECTED_SUBSCRIPTION: '22222222-2222-2222-2222-222222222222',
+      ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID: '33333333-3333-3333-3333-333333333333',
       MOCK_ACTIVE_TENANT: activeTenant,
       MOCK_ACTIVE_SUBSCRIPTION: activeSubscription,
       MOCK_AZ_COMMAND_LOG: commandLog,

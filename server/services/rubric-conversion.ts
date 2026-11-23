@@ -1,18 +1,46 @@
 import type { DesiredCriteria, MustHave, RubricCategory, RubricCategoryV2, RubricEnvelope, RubricItem } from '../../src/types/index.js'
 import { normalizeRubricEnvelope } from './extraction-contract.js'
 
+const rubricPropertyNames = new Map([
+  'schemaVersion', 'legacySourceVersionId', 'categories', 'items',
+  'id', 'name', 'weight', 'description', 'order', 'categoryId', 'text',
+  'requirementType', 'sourceText', 'sourceLocation', 'sourceRequirementId',
+  'reviewStatus', 'createdFrom',
+].map(name => [name.toLowerCase(), name]))
+
+function normalizeRubricPropertyCasing(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(normalizeRubricPropertyCasing)
+  if (!value || typeof value !== 'object') return value
+
+  const normalized: Record<string, unknown> = Object.create(null)
+  for (const [name, property] of Object.entries(value)) {
+    const key = rubricPropertyNames.get(name.toLowerCase()) ?? name
+    if (Object.hasOwn(normalized, key)) throw new Error(`Ambiguous rubric property: ${key}`)
+    normalized[key] = normalizeRubricPropertyCasing(property)
+  }
+  return normalized
+}
+
 export function isRubricV2(value: unknown): value is RubricEnvelope {
   return Boolean(value && typeof value === 'object' && (value as RubricEnvelope).schemaVersion === 'rubric-v2')
 }
 
 export function parseRubricEnvelope(raw: string | null | undefined): RubricEnvelope | undefined {
   if (!raw) return undefined
+  let parsed: unknown
   try {
-    const parsed = JSON.parse(raw)
-    return isRubricV2(parsed) ? normalizeRubricEnvelope(parsed) : undefined
-  } catch {
-    return undefined
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined
+    throw error
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const normalized = normalizeRubricPropertyCasing(parsed)
+  if (!isRubricV2(normalized)) return undefined
+  if (!Array.isArray(normalized.categories) || !Array.isArray(normalized.items)) {
+    throw new Error('Stored rubric-v2 must contain categories and items arrays')
+  }
+  return normalizeRubricEnvelope(normalized)
 }
 
 export function createLegacyConversionProposal(
@@ -90,7 +118,7 @@ export function projectMustHaves(envelope: RubricEnvelope): MustHave[] {
     .map((item, index) => ({
       id: item.id || `must-have-${index + 1}`,
       criterion: item.text,
-      description: item.sourceText || item.text,
+      description: item.text,
     }))
 }
 
@@ -100,7 +128,7 @@ export function projectDesiredCriteria(envelope: RubricEnvelope): DesiredCriteri
     .map((item, index) => ({
       id: item.id || `desired-${index + 1}`,
       qualification: item.text,
-      description: item.sourceText || item.text,
+      description: item.text,
     }))
 }
 

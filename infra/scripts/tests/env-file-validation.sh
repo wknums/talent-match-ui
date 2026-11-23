@@ -78,6 +78,18 @@ expect_invalid_entry 'sensitive-canary' 'expected KEY=VALUE' eof
   load_env_file "$profile" > "$log"
 )
 
+(
+  export ENTRA_GRANT_RUNTIME_READER_CONSENT=TRUE
+  printf 'ENV_TEST_PLAIN=loaded\n' > "$profile"
+  load_env_file "$profile" > "$log"
+  [[ -z "$ENTRA_GRANT_RUNTIME_READER_CONSENT" ]] \
+    || fail "a profile must not inherit another profile's runtime consent opt-in"
+  printf 'ENTRA_GRANT_RUNTIME_READER_CONSENT=TRUE\n' > "$profile"
+  load_env_file "$profile" > "$log"
+  [[ "$ENTRA_GRANT_RUNTIME_READER_CONSENT" == TRUE ]] \
+    || fail "an explicit runtime consent opt-in in the selected profile must be retained"
+)
+
 az() { echo UNEXPECTED_AZURE_CALL; return 99; }
 terraform() { echo UNEXPECTED_TERRAFORM_CALL; return 99; }
 export -f az terraform
@@ -90,4 +102,25 @@ if grep -Eq 'sensitive-canary|UNEXPECTED_AZURE_CALL|UNEXPECTED_TERRAFORM_CALL' "
   fail "deployment must stop before cloud commands without disclosing values"
 fi
 
-echo "PASS: environment-file errors identify the file, line, and reason without exposing values; valid profiles retain their loading behavior."
+for group in '' '   '; do
+  (
+    export ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID="$group" ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID=legacy
+    select_administration_principal
+    [[ "$ENTRA_ADMIN_PRINCIPAL_MODE" == individual && "$ENTRA_ADMIN_PRINCIPAL_OBJECT_ID" == legacy ]]
+  )
+done
+(
+  export ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID=' AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA '
+  export ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID=legacy SQL_AAD_ADMIN_OBJECT_ID=stale
+  select_administration_principal
+  [[ "$ENTRA_ADMIN_PRINCIPAL_MODE" == group ]]
+  [[ "$ENTRA_ADMIN_PRINCIPAL_OBJECT_ID" == aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa ]]
+  [[ "$SQL_AAD_ADMIN_OBJECT_ID" == "$ENTRA_ADMIN_PRINCIPAL_OBJECT_ID" ]]
+)
+if (export ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID=malformed ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID=legacy; select_administration_principal) > "$log" 2>&1; then
+  fail "a populated invalid group must never select legacy"
+else
+  [[ "$?" == 2 ]] || fail "invalid populated group must use configuration exit code 2"
+fi
+
+echo "PASS: environment-file validation and strict group/individual selection."

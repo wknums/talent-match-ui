@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { LoginForm } from '@/components/LoginForm'
@@ -13,6 +13,40 @@ import {
 } from '@/lib/api-real'
 import { authorizationContextToUser } from '@/lib/auth'
 import type { AuthorizationContext, User } from '@/types'
+import { AuthProvider, useAuth } from '@/hooks/useAuth'
+import { authApi, TalentMatchApiError } from '@/lib/api'
+
+const msal = vi.hoisted(() => {
+  const account = { homeAccountId: 'synthetic', username: 'synthetic@example.test' }
+  return { accounts: [account], inProgress: 'none', instance: {
+    getActiveAccount: () => account, getAllAccounts: () => [account],
+    acquireTokenSilent: async () => ({ accessToken: 'synthetic-not-reusable' }),
+    loginRedirect: async () => {}, logoutRedirect: async () => {},
+  } }
+})
+vi.mock('@azure/msal-react', () => ({ useMsal: () => msal }))
+vi.mock('@azure/msal-browser', () => ({
+  InteractionStatus: { None: 'none' },
+  InteractionRequiredAuthError: class extends Error {},
+}))
+vi.mock('@/lib/msal-config', () => ({
+  appAuthMode: 'entra', getEntraApiScope: () => 'api://synthetic/access_as_user',
+  getEntraLoginRequest: () => ({ scopes: ['api://synthetic/access_as_user'] }),
+}))
+
+function AuthorityProbe() {
+  const auth = useAuth()
+  return <div><span>{auth.status}</span>{auth.user?.role === 'admin' && <button>Global controls</button>}
+    {auth.error && <p role="alert">{auth.error.message}</p>}</div>
+}
+
+function currentGroupContext(): AuthorizationContext {
+  return { userId: 'member', tenantId: 'tenant', objectId: 'member', username: 'Synthetic',
+    fullName: 'Synthetic member', email: null, globalRole: 'admin', administrationMode: 'group',
+    authorityVersion: 2, authorizationVersion: 1, memberships: [],
+    authorizations: [{ role: 'admin', roleLabel: 'Admin', assignmentSource: 'system_group', organizationId: null, departmentId: null }],
+    tokenIssuedAt: new Date().toISOString(), refreshRequiredAt: new Date(Date.now() + 1000).toISOString() }
+}
 
 const entraUser: User = {
   userId: 'user-1',
@@ -28,9 +62,61 @@ afterEach(() => {
   cleanup()
   resetAuthenticatedTransport()
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+  vi.useRealTimers()
 })
 
 describe('Entra authentication UI', () => {
+  it('the actual provider removes controls exactly at expiry before an unresolved context refresh, then shows safe denial', async () => {
+    vi.useFakeTimers()
+    let rejectRefresh!: (error: Error) => void
+    const refresh = new Promise<AuthorizationContext>((_resolve, reject) => { rejectRefresh = reject })
+    const context = vi.spyOn(authApi, 'getAuthorizationContext').mockResolvedValueOnce(currentGroupContext())
+      .mockReturnValueOnce(refresh)
+    render(<AuthProvider><AuthorityProbe /></AuthProvider>)
+    await act(async () => { await Promise.resolve() })
+    expect(screen.getByText('Global controls')).toBeTruthy()
+    await act(async () => { await vi.advanceTimersByTimeAsync(999) })
+    expect(screen.getByText('Global controls')).toBeTruthy()
+    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+    expect(screen.queryByText('Global controls')).toBeNull()
+    expect(screen.getByText('loading')).toBeTruthy()
+    expect(context).toHaveBeenCalledTimes(2)
+    await act(async () => { rejectRefresh(new TalentMatchApiError('Current access was removed.', 403, 'assignment_missing')) })
+    expect(screen.getByText('access-denied')).toBeTruthy()
+    expect(screen.getByRole('alert').textContent).toBe('Current access was removed.')
+  })
+
+  it('a product mutation denial refreshes actual provider authority once and never replays the mutation', async () => {
+    const context = vi.spyOn(authApi, 'getAuthorizationContext').mockResolvedValueOnce({
+      ...currentGroupContext(), refreshRequiredAt: new Date(Date.now() + 60_000).toISOString(),
+    })
+      .mockRejectedValueOnce(new TalentMatchApiError('Current access was removed.', 403, 'assignment_missing'))
+    const http = vi.fn(async () => new Response('{}', { status: 403 }))
+    vi.stubGlobal('fetch', http)
+    render(<AuthProvider><AuthorityProbe /></AuthProvider>)
+    await waitFor(() => expect(screen.getByText('Global controls')).toBeTruthy())
+    await act(async () => { await fetchWithAuthentication('/api/jobs', { method: 'POST' }) })
+    expect(screen.queryByText('Global controls')).toBeNull()
+    expect(context).toHaveBeenCalledTimes(2)
+    expect(http).toHaveBeenCalledOnce()
+  })
+  it('derived group Admin sees all global menu destinations without local-user management or scoped grants', async () => {
+    const user = authorizationContextToUser({ userId: 'member', tenantId: 'tenant', objectId: 'member',
+      username: 'Synthetic', fullName: 'Synthetic member', email: null, globalRole: 'admin',
+      administrationMode: 'group', authorityVersion: 2, authorizationVersion: 1, memberships: [],
+      authorizations: [{ role: 'admin', roleLabel: 'Admin', assignmentSource: 'system_group', organizationId: null, departmentId: null }],
+      tokenIssuedAt: new Date().toISOString(), refreshRequiredAt: new Date(Date.now() + 60_000).toISOString(),
+    })
+    render(<UserMenu authMode="entra" user={user} onLogout={vi.fn()}
+      onManageExtractionInstructions={vi.fn()} onManageUploadSettings={vi.fn()}
+      onManageEntraAccess={vi.fn()} onManageOrganization={vi.fn()} />)
+    fireEvent.pointerDown(screen.getByRole('button', { name: /synthetic member/i }), { button: 0 })
+    for (const label of ['Extraction Instructions', 'Settings', 'Manage Entra Access', 'Manage Organization'])
+      expect(await screen.findByText(label)).toBeTruthy()
+    expect(screen.queryByText('Manage Users')).toBeNull()
+    expect(screen.queryByText('Change Password')).toBeNull()
+  })
   it('uses the explicit default for initial context without broadening scoped authorization', () => {
     const context: AuthorizationContext = {
       userId: 'user-1',

@@ -63,7 +63,6 @@ deplog.json
 oryxlog.json
 .applogs/
 .applogs.zip
-SECURITY.md
 
 # Short-lived access tokens staged for operator scripts
 .kudu_token
@@ -101,6 +100,7 @@ specs/specs/
 !.github/workflows/
 
 # .NET / Stack B
+NuGet copy.Config
 bin/
 obj/
 *.user
@@ -165,4 +165,14 @@ override.tf.json
 *_override.tf
 *_override.tf.json
 
+# VPN-related files and directories
+*[Vv][Pp][Nn]*
+
 gitadd.sh
+
+# Local deployment configuration, handoff and implementation notes
+/NuGet.Config
+/Enabling_Sharepoint_Scoring.md
+/specs/001-entra-login-authorization/plan.md
+/specs/001-entra-login-authorization/tasks.md
+/specs/001-entra-login-authorization/checklists/implementation-validation.md

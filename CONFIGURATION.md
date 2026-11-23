@@ -6,9 +6,9 @@ Azure deployment profiles, browser build settings, tests, and deployment tooling
 
 > [!IMPORTANT]
 > Never copy values from an ignored `.env`, `.env_local`, `.env_qa`, or `.env_prod`
-> file into source control. The checked-in `*.example` files retain explicitly
-> labelled illustrative settings, not verified deployment coordinates or production
-> approval. Review and replace environment-specific examples in an untracked copy.
+> file into source control. The four checked-in `.env*.example` files contain
+> blank assignments only, not runnable profiles or production approval.
+> Populate required inputs in an untracked copy using the purposes/defaults below.
 > Client IDs, object IDs, resource names, and URLs are usually not
 > secrets, but they are still environment-specific. Values marked **secret** must
 > be stored in GitHub environment secrets, Azure Key Vault, or another approved
@@ -161,9 +161,9 @@ before changing worker transaction isolation or ownership fences.
 | `AZURE_CLIENT_ID` | Conditional non-secret GUID; no default | User-assigned managed-identity client ID used by SQL, Blob, Key Vault, and `DefaultAzureCredential`. Terraform/App Service normally manages it. |
 | `AZURE_SQL_CONNECTION_STRING` | Optional **secret**, compatibility path; unset | Stack A connection string takes precedence over provider/managed-identity settings. Prefer Entra settings. Rotation/restart required. |
 | `ConnectionStrings__DefaultConnection` | Optional **secret**; unset | Stack B connection string takes precedence for SQL Server or SQLite. Prefer managed identity in Azure. ASP.NET double-underscore form maps to `ConnectionStrings:DefaultConnection`. |
-| `AZURE_SQL_WAKEUP_MAX_ATTEMPTS` | Optional positive integer; `8` | Stack A Azure SQL cold-start retry budget. Invalid numeric values are not fail-fast validated. |
-| `AZURE_SQL_WAKEUP_INITIAL_DELAY_MS` | Optional positive milliseconds; `2000` | Stack A initial exponential retry delay. |
-| `AZURE_SQL_WAKEUP_MAX_DELAY_MS` | Optional positive milliseconds; `15000` | Stack A retry-delay cap. Keep it at least the initial delay. |
+| `AZURE_SQL_WAKEUP_MAX_ATTEMPTS` | Optional positive integer; `8` | Node SQL connection retry budget, including the Stack B deployment coordinator's application database connection. Transient socket failures (`ESOCKET` / socket hang-up), timeouts and known Azure SQL transient errors use this budget; authentication errors fail immediately. `1` explicitly disables retries. Invalid numeric values are not fail-fast validated. |
+| `AZURE_SQL_WAKEUP_INITIAL_DELAY_MS` | Optional positive milliseconds; `2000` | Node SQL connection initial exponential retry delay, including deployment coordination. |
+| `AZURE_SQL_WAKEUP_MAX_DELAY_MS` | Optional positive milliseconds; `15000` | Node SQL connection retry-delay cap. Keep it at least the initial delay. Retries can help serverless wake-up but cannot overcome persistent network-policy restrictions. |
 | `AZURE_OPENAI_ENDPOINT` | Optional HTTPS URI; unset | Enables Stack A's local `/api/llm` proxy. Obtain from Azure OpenAI/Foundry resource **Keys and Endpoint**; auth uses `DefaultAzureCredential`, not an API key. |
 
 ### Browser-exposed Stack A build values
@@ -191,7 +191,7 @@ separate from the delegated Microsoft 365 source connector.
 | `AZURE_TENANT_ID` | Required for Entra auth and deployment; GUID | Product tenant from Entra **Overview** or `az account show --query tenantId`. |
 | `ENTRA_REUSE` | Optional `TRUE`/`FALSE`; `FALSE` | With product Entra authentication, reuse the shared API and selected SPA(s). Requires the two API IDs plus one client ID per selected stack: three IDs for a single stack, four for both. False creates only that inventory. |
 | `ENTRA_API_APP_CLIENT_ID` | Required at runtime in `entra`; GUID | Protected API application (client) ID. Terraform output or App registrations **Overview**. |
-| `ENTRA_API_SERVICE_PRINCIPAL_OBJECT_ID` | Required only when `ENTRA_REUSE=TRUE`; GUID | Enterprise application object ID, not app object ID. Terraform output or `az ad sp show --id <client-id>`. |
+| `ENTRA_API_SERVICE_PRINCIPAL_OBJECT_ID` | Required by Entra runtime verification and reuse; GUID | Resource enterprise application object ID, not app object ID. Used for exact direct Admin binding proof through complete `appRoleAssignedTo` pages. |
 | `ENTRA_API_IDENTIFIER_URI` | Required for Entra deployment and Stack B auth metadata | Protected API Application ID URI, usually `api://<id>`. App registration **Expose an API**. |
 | `ENTRA_API_SCOPE` | Required by Stack A Entra runtime; Stack B default `access_as_user`; deployment default `access_as_user` | Delegated scope value, not the full URI. |
 | `ENTRA_API_SCOPE_ID` | Required for deployment when `APP_AUTH_MODE=entra`, regardless of `ENTRA_REUSE`; explicit UUID, no default | Protected API manifest `api.oauth2PermissionScopes[].id` for the entry whose `value` matches `ENTRA_API_SCOPE`. Not the API client ID or scope name. Preserve existing IDs; for a new registration select and persist once before the first plan. Deployment-only, mapped to `TF_VAR_entra_api_scope_id`. |
@@ -204,11 +204,52 @@ separate from the delegated Microsoft 365 source connector.
 | `ENTRA_RECRUITER_APP_ROLE_ID` | Same as above | Stable recruiter role ID. |
 | `ENTRA_BUSINESS_PANEL_APP_ROLE_ID` | Same as above | Stable business-panel role ID. |
 | `ENTRA_CREATE_ROLE_GROUPS` | Optional `TRUE`/`FALSE`; `FALSE` | Creates shared baseline Entra security groups and role assignments only when product auth is `entra`. Deployment-only. |
-| `ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID` | Required by Entra deployment/runtime; user object GUID | First administrator's Entra **user object ID**. Get with `az ad user show --id <upn> --query id`. |
+| `ENTRA_SYSTEM_ADMIN_GROUP_OBJECT_ID` | Optional group object GUID; blank selects legacy mode | Nonblank selects the sole human global Admin group and desired SQL administrator. Invalid populated input fails, never falls back to the individual. Deploy to commit a changed selection; ordinary routes keep the last committed generation until verified CAS. |
+| `ENTRA_BOOTSTRAP_ADMIN_OBJECT_ID` | Required only for blank-group legacy selection; user object GUID | Exact enabled workforce individual, never a group. Non-authoritative in committed group mode, even if retained in the profile. |
 | `ENTRA_BOOTSTRAP_ORGANIZATION_NAME` | Conditional non-secret text | Required by the post-deployment admin data seed. Organization to create/adopt. |
 | `ENTRA_BOOTSTRAP_DEPARTMENT_NAME` | Conditional non-secret text | Required by the post-deployment admin data seed. Department to create/adopt. |
+| `ENTRA_RUNTIME_READER_CLIENT_ID` | Server-only managed-identity client ID | Selects the runtime Graph reader; Stack A falls back to `AZURE_CLIENT_ID`/system identity, Stack B uses its configured identity. Use the intended selected identity, not a browser/source credential. |
+| `ENTRA_RUNTIME_READER_STACK_A_PRINCIPAL_ID`, `ENTRA_RUNTIME_READER_STACK_B_PRINCIPAL_ID` | Deployment-only object IDs for included stacks | Targets for approved read-only runtime Graph permissions; not client IDs. No grants to excluded stacks. |
+| `ENTRA_RUNTIME_READER_STACK_A_CLIENT_ID`, `ENTRA_RUNTIME_READER_STACK_B_CLIENT_ID` | Deployment runtime wiring | Per-stack managed-identity client IDs propagated as runtime reader selection. |
+| `ENTRA_GRANT_RUNTIME_READER_CONSENT` | Explicit opt-in in the selected untracked profile; default `FALSE` when unset/blank; `TRUE` only after live approval | Inherited values are cleared when loading a profile. Fenced Terraform preparation may create only the selected readers' missing application `GroupMember.Read.All`, `User.Read.All`, `Application.Read.All` in the product tenant (`AZURE_TENANT_ID`), not the Microsoft 365 source tenant. Pending preflight is incomplete, and strict Graph/ownership/identity readback gates stack changes. `FALSE` requires existing approved consent. Do not enable for independently managed existing assignments or disable while Terraform owns grants: review ownership first. See the [deployment prerequisite and ownership decision](infra/README.md#entra-runtime-consent-prerequisite). |
+| `ENTRA_GROUP_ASSIGNMENT_LICENSED` | Deployment preflight; explicit `TRUE` in group mode | Operator assertion of applicable group-assignment licensing; does not grant a license or bypass actual binding/assignment-required checks. |
+| `ENTRA_ADMIN_ENVIRONMENT_KEY`, `ENTRA_ADMIN_SQL_TARGET_KEY` | Required stable server/deployment target keys | Bind shared authority, transition, receipts and audit to this environment and exact SQL target. Do not reuse another environment's keys. |
+| `ENTRA_ADMIN_TRANSITION_STAGE` | Wrapper-controlled prepare/switch/retire phase | Leave blank in templates; not an operator shortcut to promotion or cleanup. |
+| `ENTRA_VERIFICATION_MEMBER_OBJECT_ID` | Verification handoff only; individual user object ID | Same self-authenticated actor as the persisted candidate application receipts and fresh SQL proof. In individual rollback, the exact selected user may be outside the prior group. |
 
 No SPA client secret is supported or required.
+
+The administration deployment journal uses the application database selected by
+`SQL_SERVER_NAME`/`SQL_DATABASE_NAME` and the stable administration target keys.
+Approved initial managed-SQL creation runs before the journal and persists its
+generated coordinates to this profile. It requires SQL connectivity, not Blob
+connectivity or a separate journal database. Reused SQL must already exist.
+`ENTRA_ADMIN_TRANSITION_STATE_PATH` is obsolete and no longer read.
+See [SQL journal setup, permissions and migration](docs/ENTRA_AUTHORIZATION.md#sql-deployment-journal).
+See [initial provisioning and selected-runtime updates](infra/README.md#new-environment-deployment-order)
+for the creation opt-in and the distinction between deployment-scoped readiness
+and environment-wide administration certification.
+
+The committed templates are **blank inventories**, not runnable deployment profiles; populate
+only an untracked copy. Keep environment-specific names, identifiers, endpoints and secrets
+out of templates and reports. Never prefix server reader, transition, SQL or credential inputs
+with `VITE_`; only the documented public browser configuration may be exposed.
+
+Runtime directory evidence is complete, tenant-bound and non-sliding (≤5 minutes from collection
+start; conservative adapters use 270 seconds). Missing/overage token claims can be resolved by
+complete Graph proof; claim-supplied URLs are never followed. Group eligibility is direct,
+enabled workforce users only, with mixed prohibited membership rejected. Automatic personal
+context creates no per-user Admin grant and preserves local disablement, valid defaults and
+independent scopes. Legacy direct binding uses the configured resource service principal,
+exact principal/type/resource/role matches and complete `appRoleAssignedTo` pages; no
+`Directory.Read.All` or directory write is added.
+
+New application privileged operations are revoked within 15 minutes after effective authoritative
+change. This is not SQL cached-session termination or custom-API CAE. Runtime reads, deployment
+write/consent authority, SQL bootstrap-as-self and delegated Microsoft 365 source consent are
+separate purposes. See [operator procedures](docs/ENTRA_AUTHORIZATION.md) and
+[security boundaries](SECURITY.md). No live deployment/consent or SQL Server acceptance is certified
+by the local implementation checkpoint.
 
 ### Obtaining ENTRA_API_SCOPE_ID
 
@@ -518,17 +559,17 @@ Raster timeout is fixed at 120 seconds; it has no environment variable.
 | `APP_NAME_STACK_A_INFIX` | Optional lowercase letters/digits/internal hyphens; `node` | Replaces `node` in `app-<project>-<infix>-<environment>` for Stack A only. Unset/empty profile values preserve the default. Full app name must be at most 60 characters and globally available. Changing an existing name forces App Service replacement; update redirect URIs, callbacks, CORS origins and external URLs. Does not rename managed identities or shared resources. |
 | `APP_NAME_STACK_B_INFIX` | Optional lowercase letters/digits/internal hyphens; `blazor` | Replaces `blazor` in the Stack B App Service name, with the same naming/replacement constraints as Stack A. Choose distinct infixes when deploying both stacks. |
 | `STACK_TARGET` | Optional `shared-only`/`stack-a`/`stack-b`/`both`; `both` | Defines the shared provisioning inventory, including selected SPAs, identities and runtime grants. Command targets must be a subset of the profile. |
-| `APP_SERVICE_PLAN_SKU` | Optional valid App Service SKU; `B1` | Shared plan SKU (`B1` local template, `B2` QA, `S1` production). Validate region quota/pricing. |
+| `APP_SERVICE_PLAN_SKU` | Optional valid App Service SKU; `B1` | Shared plan SKU; templates leave it blank. Select deliberately for the environment and validate region quota/pricing. |
 | `AZ_APP_SERVICE_PLAN_REUSE` | Optional `TRUE`/`FALSE`; `FALSE` | Reuse plan. True requires `AZ_APP_SERVICE_PLAN_NAME` and `AZ_APP_SERVICE_PLAN_RG`. |
 | `AZ_APP_SERVICE_PLAN_NAME`, `AZ_APP_SERVICE_PLAN_RG` | Conditional text | Existing plan coordinates from portal/CLI. |
 | `AZ_SQL_REUSE` | Optional `TRUE`/`FALSE`; `FALSE` | Reuse SQL. True requires `SQL_SERVER_NAME`, `SQL_DATABASE_NAME`, and `SQL_RG`. False requires explicit creation approval and Entra admin. |
 | `ALLOW_CREATE_AZURE_SQL` | Conditional `TRUE`; `FALSE` | Destructive-cost guard required whenever `AZ_SQL_REUSE` is not true. |
-| `AZ_SQL_BOOTSTRAP_ENABLED` | Optional `TRUE`/`FALSE`; `TRUE` | Runs post-provision Entra database-user/schema bootstrap. Disable only when the operator host cannot reach reused private SQL, then run bootstrap from a connected host. |
+| `AZ_SQL_BOOTSTRAP_ENABLED` | Optional `TRUE`/`FALSE`; `TRUE` | Enables approved runtime SQL user/role provisioning (`db_datareader`, `db_datawriter`, `db_ddladmin`, plus the deployment-journal restriction). Creates the empty application schema only if absent; does not initialize tables or delete/drop application data. Separate startup migrations are unaffected. With `FALSE`, missing included runtime users/roles block deployment; provision them through an approved connected SQL operator. |
 | `SQL_SERVER_NAME`, `SQL_DATABASE_NAME`, `SQL_RG` | Required for SQL reuse and authorization scripts | Supply existing SQL coordinates before reuse. Shared apply or `sync-deployment-profile.sh` writes the actual created/reused values into the selected profile for subsequent bootstrap/role commands; plans do not write them and SQL ownership flags stay unchanged. Runtime uses FQDN/name outputs. |
 | `SQL_SERVER_FQDN` | Deployment-generated text | Saved alongside SQL coordinates after shared apply. Used by the manual SQL/bootstrap helpers; application settings use the shared Terraform FQDN output. |
 | `SQL_ADMIN_LOGIN` | Optional text; `sqladmin` | SQL administrator login used only when applicable. |
 | `SQL_ADMIN_PASSWORD` | Optional **secret**; empty | Password admin secret. Empty supports Entra-only administration. Use Key Vault/GitHub secret if required. |
-| `SQL_AAD_ADMIN_LOGIN`, `SQL_AAD_ADMIN_OBJECT_ID` | Required when creating SQL | Entra SQL administrator display/login and object GUID; get from Entra user/group and verify with Azure CLI. |
+| `SQL_AAD_ADMIN_LOGIN`, `SQL_AAD_ADMIN_OBJECT_ID` | Selected SQL administrator inputs | In group mode the validated selected group ID/label takes precedence, including reused SQL; old individual inputs cannot override it. Blank-group legacy uses the validated individual. Normal deployment switches only the single administrator slot and verifies fresh access before application CAS. |
 | `AZ_KEY_VAULT_ENABLED` | Optional `TRUE`/`FALSE`; `FALSE` | Include Key Vault and secret references. |
 | `AZ_KEY_VAULT_REUSE` | Optional `TRUE`/`FALSE`; `FALSE` | Requires Key Vault enabled plus `AZ_KEY_VAULT_NAME` and `AZ_KEY_VAULT_RG`. |
 | `AZ_KEY_VAULT_NAME`, `AZ_KEY_VAULT_RG` | Required when reuse is true; optional create-time overrides when reuse is false | With `AZ_KEY_VAULT_REUSE=TRUE`, identify the existing vault from portal/CLI. With reuse false, nonblank values set the name and existing target resource group for the newly managed vault; blank values create `kv-<project>-<environment>` in `RESOURCE_GROUP`. A custom target resource group must already exist. Changing either value after creation forces vault replacement, so review the plan and migrate any existing keys/secrets before applying. |
@@ -729,7 +770,7 @@ the endpoint; preserve the intended resource ownership and Terraform state.
 `global.json` selects the stable .NET SDK 10.0.402 feature band, with patch
 roll-forward only. Local builds and the deployment workflow use that same SDK
 selection. `dotnet/Directory.Build.props` aligns Microsoft .NET 10 package
-references to 10.0.13 and audits direct and transitive dependencies at every
+references to 10.0.14 and audits direct and transitive dependencies at every
 severity. `NuGet.Config` explicitly selects the public NuGet vulnerability
 database without changing package download sources. Advisories and unavailable
 audit data fail restore/build rather than being suppressed.
@@ -744,7 +785,7 @@ dotnet list dotnet/TalentMatch.slnx package --vulnerable --include-transitive --
 ```
 
 The Stack B deployment packager publishes a self-contained `linux-x64` application
-with .NET and ASP.NET Core 10.0.13, using the shared `DotNetPatchVersion` pin.
+with .NET and ASP.NET Core 10.0.14, using the shared `DotNetPatchVersion` pin.
 It restores the Release runtime assets explicitly and refuses to package output
 without the bundled runtime. The packager passes `PackageStackB=true`; only the
 server project maps that flag to Linux x64/self-contained settings, leaving the
@@ -872,5 +913,5 @@ behavior rather than intended behavior:
    while the shared scoring-profile provider falls back to
    `passthrough-llm`/`medium`; set `AWR_MODEL_ID` and `AWR_REASONING_LEVEL`
    explicitly to avoid drift.
-8. `AWR_AAD_ISSUER` is advertised in the general/production templates but has
-   no runtime reader.
+8. `AWR_AAD_ISSUER` has no runtime reader; the blank templates do not advertise
+   it as an effective authentication control.
