@@ -708,6 +708,11 @@ test('managed Terraform stage executes reviewed plans but refuses parent/setting
   after.azuread_administrator[0].object_id = 'candidate'
   after.azuread_administrator[0].login_username = 'Candidate'
   const grant = { principalObjectId: 'old', resource: 'api', permission: 'admin-role' }
+  const upgradeBefore = { ...before, id: '/subscriptions/synthetic/resourceGroups/synthetic/providers/Microsoft.Sql/servers/synthetic-server', identity: [] }
+  const upgradeAfter = { ...upgradeBefore, identity: [{ type: 'SystemAssigned', principal_id: null, tenant_id: null }] }
+  const identityChange = { mode: 'managed', address: 'module.sql.azurerm_mssql_server.main[0]', type: 'azurerm_mssql_server',
+    change: { actions: ['update'], before: upgradeBefore, after: upgradeAfter,
+      after_unknown: { identity: [{ principal_id: true, tenant_id: true }] } } }
   const changes = [
     { type: 'azurerm_mssql_server', change: { actions: ['update'], before, after }, allowed: true, stage: 'sql_switched' },
     { type: 'azurerm_mssql_server', change: { actions: ['delete', 'create'], before, after }, allowed: false, stage: 'prepare' },
@@ -720,8 +725,12 @@ test('managed Terraform stage executes reviewed plans but refuses parent/setting
     { type: 'azuread_app_role_assignment', change: { actions: ['delete'], before: {
       principal_object_id: 'independent', resource_object_id: 'api', app_role_id: 'admin-role',
     } }, allowed: false, stage: 'retire' },
+    ...['sql-bootstrap', 'shared-bootstrap', ''].flatMap(planMode => [
+      { ...identityChange, allowed: false, stage: 'prepare', planMode },
+      { ...identityChange, allowed: true, stage: 'prepare', planMode, approval: 'TRUE' },
+    ]),
   ]
-  for (const { allowed, stage, ...change } of changes) {
+  for (const { allowed, stage, planMode = '', approval = '', ...change } of changes) {
     const result = spawnSync(process.platform === 'win32' ? 'C:/Program Files/Git/bin/bash.exe' : 'bash', ['-c', `
 set -euo pipefail
 source "$TEST_COMMON"
@@ -734,9 +743,10 @@ terraform() {
     *) return 90;;
   esac
 }
-run_terraform "$TEST_ROOT" apply
+run_terraform "$TEST_ROOT" apply "$TEST_PLAN_MODE"
 `], { encoding: 'utf8', env: { ...process.env, APP_AUTH_MODE: 'entra', AZURE_SUBSCRIPTION_ID: 'synthetic',
       ENVIRONMENT: 'synthetic', TF_VAR_entra_administration_stage: stage,
+      AZ_SQL_ALLOW_IDENTITY_UPGRADE: approval, TEST_PLAN_MODE: planMode,
       ADMIN_ALLOWED_RETIREMENTS: JSON.stringify([grant]), TEST_PLAN: JSON.stringify({ resource_changes: [change] }),
       TEST_COMMON: fileURLToPath(new URL('../lib/common.sh', import.meta.url)).replaceAll('\\', '/'),
       TEST_ROOT: fileURLToPath(new URL('../../terraform/live/shared', import.meta.url)).replaceAll('\\', '/') } })

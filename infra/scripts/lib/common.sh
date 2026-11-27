@@ -62,7 +62,7 @@ load_env_file() {
     ENTRA_RUNTIME_READER_CLIENT_ID ENTRA_RUNTIME_READER_STACK_A_CLIENT_ID ENTRA_RUNTIME_READER_STACK_B_CLIENT_ID \
     ENTRA_RUNTIME_READER_STACK_A_PRINCIPAL_ID ENTRA_RUNTIME_READER_STACK_B_PRINCIPAL_ID \
     ENTRA_GRANT_RUNTIME_READER_CONSENT ENTRA_ADMIN_ENVIRONMENT_KEY ENTRA_ADMIN_SQL_TARGET_KEY \
-    ENTRA_GROUP_ASSIGNMENT_LICENSED; do
+    ENTRA_GROUP_ASSIGNMENT_LICENSED AZ_SQL_ALLOW_IDENTITY_UPGRADE; do
     export "$administration_key="
   done
 
@@ -93,6 +93,9 @@ load_env_file() {
     (export "$key=$value") 2>/dev/null && export "$key=$value" 2>/dev/null \
       || log_fatal "Invalid environment entry at $env_file:$line_number: cannot export variable '$key' (it may be read-only)."
   done < "$env_file"
+  if [[ -n "${AZ_SQL_ALLOW_IDENTITY_UPGRADE:-}" ]]; then
+    validate_enum AZ_SQL_ALLOW_IDENTITY_UPGRADE TRUE FALSE
+  fi
 }
 
 select_administration_principal() {
@@ -610,7 +613,37 @@ let text=""; process.stdin.on("data", c=>text+=c).on("end",()=>{
     for(const admin of result.azuread_administrator??[]) { delete admin.object_id; delete admin.login_username; }
     return result;
   };
+  const hasUnknown=value=>value===true || (value && typeof value==="object" &&
+    Object.values(value).some(hasUnknown));
+  const withoutIdentity=value=>{
+    const result={...value}; delete result.identity; return result;
+  };
+  const approvedIdentityUpgrade=change=>{
+    if(process.env.AZ_SQL_ALLOW_IDENTITY_UPGRADE!=="TRUE" ||
+      process.env.TF_VAR_entra_administration_stage!=="prepare" ||
+      change.mode!=="managed" || change.type!=="azurerm_mssql_server" ||
+      change.address!=="module.sql.azurerm_mssql_server.main[0]" ||
+      normalize(change.change?.actions)!==normalize(["update"])) return false;
+    const {before,after,after_unknown:unknown={}}=change.change;
+    if(!before || !after ||
+      !/^\/subscriptions\/[^/]+\/resourceGroups\/[^/]+\/providers\/Microsoft\.Sql\/servers\/[^/]+$/i.test(before.id??"") ||
+      !equalId(before.id,after.id) || !Array.isArray(before.identity) || before.identity.length!==0 ||
+      !Array.isArray(after.identity) || after.identity.length!==1 ||
+      normalize(withoutIdentity(before))!==normalize(withoutIdentity(after)) ||
+      hasUnknown(withoutIdentity(unknown))) return false;
+    const identity=after.identity[0], identityUnknown=unknown.identity?.[0]??{};
+    if(!identity || identity.type!=="SystemAssigned" ||
+      Object.keys(identity).some(key=>!["type","principal_id","tenant_id","identity_ids"].includes(key)) ||
+      (identity.identity_ids!=null && (!Array.isArray(identity.identity_ids) || identity.identity_ids.length!==0)) ||
+      (unknown.identity!==undefined && (!Array.isArray(unknown.identity) || unknown.identity.length!==1)) ||
+      hasUnknown(Object.fromEntries(Object.entries(identityUnknown)
+        .filter(([key])=>!["principal_id","tenant_id"].includes(key))))) return false;
+    return ["principal_id","tenant_id"].every(key=>identityUnknown[key]===true
+      ?identity[key]==null
+      :/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(identity[key]??""));
+  };
   const unsafe=(plan.resource_changes??[]).some(change=>{
+    if(approvedIdentityUpgrade(change)) return false;
     if(process.env.ADMIN_PLAN_MODE!=="sql-bootstrap" &&
       ["azurerm_mssql_server","azurerm_mssql_database"].includes(change.type) &&
       change.change?.actions?.includes("create")) return true;
@@ -646,7 +679,8 @@ let text=""; process.stdin.on("data", c=>text+=c).on("end",()=>{
       plannedReaders.add(key);
     }
     return change.type==="azurerm_mssql_server" && change.change?.before && change.change?.after &&
-      normalize(preservedServer(change.change.before))!==normalize(preservedServer(change.change.after));
+      (hasUnknown(change.change.after_unknown?.identity) ||
+        normalize(preservedServer(change.change.before))!==normalize(preservedServer(change.change.after)));
   });
   const deletedFoundation=["sql-bootstrap","shared-bootstrap"].includes(process.env.ADMIN_PLAN_MODE) &&
     (plan.resource_drift??[]).some(change=>change.change?.actions?.includes("delete"));

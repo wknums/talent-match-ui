@@ -334,7 +334,8 @@ The same environment profile drives both initial provisioning and later updates:
    existing shared Terraform workspace. The initial SQL administrator must be
    the approved interactive operator identified by the profile; an existing
    administrator is preserved. Updates, deletions, replacements and recreation
-   of previously deleted managed resources are rejected by the bootstrap guard.
+   of previously deleted managed resources are rejected by the bootstrap guard,
+   except for the explicitly approved identity-only upgrade described below.
 3. Persist SQL outputs and stable journal keys back to the selected profile.
    Connect to SQL and initialize/acquire the deployment journal.
 4. If this is an initial environment with no prior application bootstrap
@@ -350,6 +351,60 @@ The same environment profile drives both initial provisioning and later updates:
    remain prerequisites; the script does not weaken network or consent policies.
    With `AZ_SQL_BOOTSTRAP_ENABLED=FALSE`, missing workload users/roles must be
    provisioned by an approved SQL operator; the wrapper will not grant them.
+
+### Upgrading an existing managed SQL server identity
+
+The SQL module now creates managed servers with a system-assigned identity.
+An older server managed by this workspace (`AZ_SQL_REUSE=FALSE`) may need an
+in-place identity addition. The default administration/bootstrap guard rejects
+that update; it is not an Azure permission error. A profile using
+`AZ_SQL_REUSE=TRUE` reads an independently managed server instead, and a server
+already carrying the identity needs no such upgrade. Do not change reuse flags
+to avoid the guard: that changes Terraform ownership.
+
+For the specific rejected plan that adds only `identity.type = SystemAssigned`:
+
+1. Obtain the updated scripts and confirm the original tenant, subscription,
+   profile and shared Terraform workspace. Retain state and deployment history.
+2. Review the saved plan locally. It must update only the existing SQL server's
+   missing identity, preserve its administrator and authentication/network
+   settings, and propose no destruction or replacement. Plan files can contain
+   secrets; do not publish them. From the repository root in PowerShell:
+
+   ```powershell
+   terraform '-chdir=.\infra\terraform\live\shared' show tfplan
+   ```
+
+3. After obtaining approval, add this to the same untracked deployment profile:
+
+   ```env
+   AZ_SQL_ALLOW_IDENTITY_UPGRADE=TRUE
+   ```
+
+4. Resume through the positional wrapper, not a direct apply of the rejected
+   plan. It generates a fresh plan and checks the exact identity-only exception.
+   For the customer's `.env.azure`/`test`/`stack-b` selection, from PowerShell:
+
+   ```powershell
+   & 'C:\Program Files\Git\bin\bash.exe' '.\infra\scripts\deploy.sh' .env.azure test plan stack-b
+   & 'C:\Program Files\Git\bin\bash.exe' '.\infra\scripts\deploy.sh' .env.azure test apply stack-b
+   ```
+
+   In Entra mode, `plan` is read-only coordinator preflight, not a full Terraform
+   plan; the reviewed identity addition is still checked during `apply`.
+   The exception works in SQL bootstrap, shared bootstrap and normal preparation.
+   It never permits an administrator switch in the same update, replacement of
+   an existing identity, or unrelated resource updates.
+5. Verify the actual server identity using the profile's SQL coordinates:
+
+   ```powershell
+   az sql server show --resource-group "<SQL_RG>" --name "<SQL_SERVER_NAME>" --query identity --output json
+   ```
+
+   Confirm `SystemAssigned` and nonempty principal/tenant IDs. Remove the approval
+   or set it back to `FALSE`, then continue any remaining checks required by the
+   wrapper. The identity addition grants no Microsoft Graph roles; directory
+   consent and SQL user/role provisioning are separate prerequisites.
 
 SQL workload access is granted to each included **runtime managed identity**,
 not the SPA, Microsoft 365 connector, or signed-in application user:

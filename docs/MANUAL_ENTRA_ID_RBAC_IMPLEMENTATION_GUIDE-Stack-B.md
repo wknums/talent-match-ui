@@ -375,6 +375,13 @@ Microsoft.Sql/servers/administrators/write
 
 Scope this permission to the SQL logical server where possible.
 
+An existing server owned by Terraform (`AZ_SQL_REUSE=FALSE`) may need the new
+system-assigned identity, while a reused server is only read by this deployment.
+If apply stops at `shared:plan-check` with an identity-only SQL update, follow
+[the reviewed one-time SQL identity upgrade](../infra/README.md#upgrading-an-existing-managed-sql-server-identity).
+Do not change reuse flags, replace the administrator in the portal, or bypass
+the guard. This is an infrastructure upgrade, not a missing runtime Graph grant.
+
 ### 10.2 Connect from an Approved Bootstrap Host
 
 The active environment uses a private SQL endpoint and has

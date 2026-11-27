@@ -564,9 +564,11 @@ Raster timeout is fixed at 120 seconds; it has no environment variable.
 | `AZ_APP_SERVICE_PLAN_NAME`, `AZ_APP_SERVICE_PLAN_RG` | Conditional text | Existing plan coordinates from portal/CLI. |
 | `AZ_SQL_REUSE` | Optional `TRUE`/`FALSE`; `FALSE` | Reuse SQL. True requires `SQL_SERVER_NAME`, `SQL_DATABASE_NAME`, and `SQL_RG`. False requires explicit creation approval and Entra admin. |
 | `ALLOW_CREATE_AZURE_SQL` | Conditional `TRUE`; `FALSE` | Destructive-cost guard required whenever `AZ_SQL_REUSE` is not true. |
+| `AZ_SQL_ALLOW_IDENTITY_UPGRADE` | Optional `TRUE`/`FALSE`; `FALSE` | One-time approval for an existing Terraform-managed SQL server to gain its missing system-assigned identity during preparation. Only an identity-only in-place update is allowed; administrator/authentication changes, other settings, identity replacement/removal and unrelated unknown values remain rejected. Set in the selected profile only after reviewing the plan; remove or reset after the upgrade. Does not modify reused SQL or grant Graph permissions. See [SQL identity upgrade recovery](infra/README.md#upgrading-an-existing-managed-sql-server-identity). |
 | `AZ_SQL_BOOTSTRAP_ENABLED` | Optional `TRUE`/`FALSE`; `TRUE` | Enables approved runtime SQL user/role provisioning (`db_datareader`, `db_datawriter`, `db_ddladmin`, plus the deployment-journal restriction). Creates the empty application schema only if absent; does not initialize tables or delete/drop application data. Separate startup migrations are unaffected. With `FALSE`, missing included runtime users/roles block deployment; provision them through an approved connected SQL operator. |
 | `SQL_SERVER_NAME`, `SQL_DATABASE_NAME`, `SQL_RG` | Required for SQL reuse and authorization scripts | Supply existing SQL coordinates before reuse. Shared apply or `sync-deployment-profile.sh` writes the actual created/reused values into the selected profile for subsequent bootstrap/role commands; plans do not write them and SQL ownership flags stay unchanged. Runtime uses FQDN/name outputs. |
 | `SQL_SERVER_FQDN` | Deployment-generated text | Saved alongside SQL coordinates after shared apply. Used by the manual SQL/bootstrap helpers; application settings use the shared Terraform FQDN output. |
+| `SQL_SERVER_IDENTITY_PRINCIPAL_ID` | Conditional non-secret object GUID; no default | SQL server managed-identity service principal used for directory-resolution preflight during name-based workload SQL user creation. Shared apply/profile sync fills a missing value from `sql_directory_resolution_principal_id` when available. See [Obtaining the SQL server identity principal ID](#obtaining-the-sql-server-identity-principal-id) for manual lookup and user-assigned identities. |
 | `SQL_ADMIN_LOGIN` | Optional text; `sqladmin` | SQL administrator login used only when applicable. |
 | `SQL_ADMIN_PASSWORD` | Optional **secret**; empty | Password admin secret. Empty supports Entra-only administration. Use Key Vault/GitHub secret if required. |
 | `SQL_AAD_ADMIN_LOGIN`, `SQL_AAD_ADMIN_OBJECT_ID` | Selected SQL administrator inputs | In group mode the validated selected group ID/label takes precedence, including reused SQL; old individual inputs cannot override it. Blank-group legacy uses the validated individual. Normal deployment switches only the single administrator slot and verifies fresh access before application CAS. |
@@ -595,6 +597,61 @@ CORS, and policy limits are never inferred or replaced. See
 [generated deployment profile settings](infra/README.md#generated-deployment-profile-settings)
 for the complete field groups, callback registration boundary, and existing-state
 sync command.
+
+### Obtaining the SQL server identity principal ID
+
+`SQL_SERVER_IDENTITY_PRINCIPAL_ID` is the **Object (principal) ID** of the
+managed identity the selected **SQL logical server** uses for Microsoft Entra
+directory resolution. It is not the identity's client/application ID, its Azure
+resource ID, a Stack A/Stack B runtime identity, or `SQL_AAD_ADMIN_OBJECT_ID`.
+
+Sign in to the profile's tenant and select its subscription. Replace the
+placeholders below with `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `SQL_RG`, and
+`SQL_SERVER_NAME`; use the logical server name, not its FQDN or database name.
+The lookup requires read access to the server.
+
+```powershell
+az login --tenant "<tenant-guid>"
+az account set --subscription "<subscription-guid>"
+az sql server show --resource-group "<sql-resource-group>" --name "<sql-server-name>" --query identity.principalId --output tsv
+```
+
+For a **system-assigned** server identity (the repository's SQL creation
+default), the final command returns the GUID to put in the selected untracked
+deployment profile:
+
+```env
+SQL_SERVER_IDENTITY_PRINCIPAL_ID=<sql-server-managed-identity-object-guid>
+```
+
+In Azure portal, open the **SQL server** resource, not the SQL database. Under
+**Security > Identity**, inspect the system-assigned identity's **Object
+(principal) ID**; the server's **Properties** page also displays its
+**System Assigned Managed Identity** ID.
+
+For a reused server configured with a **primary user-assigned identity**, do
+not use `identity.principalId` (it identifies the system-assigned identity, if
+present). Read the primary identity's resource ID, then look up its principal ID:
+
+```powershell
+az sql server show --resource-group "<sql-resource-group>" --name "<sql-server-name>" --query primaryUserAssignedIdentityId --output tsv
+az identity show --ids "<primary-user-assigned-identity-resource-id>" --query principalId --output tsv
+```
+
+Copy the second command's GUID into the same profile setting. In the portal,
+inspect the server's **Identity** page to identify the primary user-assigned
+identity, then open that managed identity and copy its **Principal ID**. Do not
+pick an arbitrary attached identity. The current Terraform output reads the
+system-assigned principal ID only, so verify the primary user-assigned identity
+manually rather than relying on profile sync for this case.
+
+If the relevant lookup is blank or fails, stop and have the authorized resource
+owner verify the server identity and read permissions; do not substitute another
+ID. Obtaining or setting this value grants no directory permissions. The
+name-based workload bootstrap separately checks approved Microsoft Graph
+`Application.Read.All` consent for this identity. See Microsoft's
+[Azure SQL managed-identity guidance](https://learn.microsoft.com/en-us/azure/azure-sql/database/authentication-azure-ad-user-assigned-managed-identity?view=azuresql)
+for identity configuration and permissions.
 
 ### Separate managed-identity setup
 

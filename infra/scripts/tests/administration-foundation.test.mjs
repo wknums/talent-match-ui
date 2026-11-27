@@ -155,13 +155,13 @@ test('shared foundation runs under a real journal intent and resumes from actual
   } finally { await journal.close() }
 })
 
-function planStatus(mode, change, drift = []) {
+function planStatus(mode, change, drift = [], approval = {}) {
   const source = readFileSync(new URL('../lib/common.sh', import.meta.url), 'utf8')
   const start = source.indexOf('let text="";')
   const end = source.indexOf("\n});'", start)
   assert.ok(start >= 0 && end > start)
   const stdin = new EventEmitter()
-  const process = { stdin, env: { ADMIN_PLAN_MODE: mode } }
+  const process = { stdin, env: { ADMIN_PLAN_MODE: mode, ...approval } }
   runInNewContext(source.slice(start, end + '\n});'.length), {
     process, structuredClone, console: { error() {} },
   })
@@ -187,6 +187,67 @@ test('pre-journal SQL plan permits only initial SQL creation and rejects modific
   assert.equal(planStatus('shared-bootstrap', { mode: 'managed', type: 'azuread_app_role_assignment',
     address: 'module.entra.azuread_app_role_assignment.runtime_reader["stack_b:User.Read.All"]',
     change: { actions: ['create'] } }), 4)
+})
+
+const identityUpgradeApproval = { AZ_SQL_ALLOW_IDENTITY_UPGRADE: 'TRUE', TF_VAR_entra_administration_stage: 'prepare' }
+const identityUpgrade = {
+  mode: 'managed', type: 'azurerm_mssql_server', address: 'module.sql.azurerm_mssql_server.main[0]',
+  change: {
+    actions: ['update'],
+    before: { id: server, name: 'sql-fixture-test', identity: [], minimum_tls_version: '1.2',
+      azuread_administrator: [{ object_id: actor, login_username: 'Operator', azuread_authentication_only: true }] },
+    after: { id: server, name: 'sql-fixture-test', identity: [{ type: 'SystemAssigned', principal_id: null, tenant_id: null }],
+      minimum_tls_version: '1.2',
+      azuread_administrator: [{ object_id: actor, login_username: 'Operator', azuread_authentication_only: true }] },
+    after_unknown: { identity: [{ principal_id: true, tenant_id: true }] },
+  },
+}
+
+test('identity-only SQL upgrades require explicit preparation approval in every plan mode', () => {
+  for (const mode of ['sql-bootstrap', 'shared-bootstrap', '']) {
+    assert.equal(planStatus(mode, identityUpgrade), 4)
+    assert.equal(planStatus(mode, identityUpgrade, [], { ...identityUpgradeApproval, AZ_SQL_ALLOW_IDENTITY_UPGRADE: 'FALSE' }), 4)
+    assert.equal(planStatus(mode, identityUpgrade, [], { ...identityUpgradeApproval, TF_VAR_entra_administration_stage: 'sql_switched' }), 4)
+    assert.equal(planStatus(mode, identityUpgrade, [], identityUpgradeApproval), 0)
+    const known = structuredClone(identityUpgrade)
+    known.change.after.identity[0] = { type: 'SystemAssigned', principal_id: actor, tenant_id: actor }
+    known.change.after_unknown = {}
+    assert.equal(planStatus(mode, known, [], identityUpgradeApproval), 0)
+  }
+})
+
+test('identity upgrade approval never permits replacement, authority drift, other identity changes or unknown settings', () => {
+  const mutations = [
+    item => { item.change.actions = ['delete', 'create'] },
+    item => { item.address = 'module.other.azurerm_mssql_server.main[0]' },
+    item => { item.mode = 'data' },
+    item => { item.change.after.id = `${server}-other` },
+    item => { item.change.before.identity = [{ type: 'SystemAssigned', principal_id: actor, tenant_id: actor }] },
+    item => { item.change.after.identity[0].type = 'SystemAssigned, UserAssigned' },
+    item => { item.change.after.identity[0].identity_ids = ['another-identity'] },
+    item => { item.change.after.identity = [] },
+    item => { item.change.before.identity = [{ type: 'SystemAssigned', principal_id: actor, tenant_id: actor }];
+      item.change.after.identity = []; item.change.after_unknown = {} },
+    item => { item.change.after.minimum_tls_version = '1.0' },
+    item => { item.change.after.azuread_administrator[0].object_id = 'another-administrator' },
+    item => { item.change.after.azuread_administrator[0].azuread_authentication_only = false },
+    item => { item.change.after_unknown.azuread_administrator = [{ object_id: true }] },
+    item => { item.change.after_unknown.tags = true },
+    item => { item.change.after_unknown.identity[0].type = true },
+    item => { item.change.after_unknown.identity = true },
+    item => { item.change.after_unknown.identity[0].identity_ids = true },
+    item => { item.change.after_unknown.identity[0].unrecognized = true },
+    item => { item.change.after.identity[0].principal_id = 'invalid-principal' },
+  ]
+  for (const mode of ['sql-bootstrap', 'shared-bootstrap', '']) {
+    for (const mutate of mutations) {
+      const change = structuredClone(identityUpgrade)
+      mutate(change)
+      assert.equal(planStatus(mode, change, [], identityUpgradeApproval), 4, `${mode || 'normal'}: ${mutate}`)
+    }
+  }
+  for (const mode of ['sql-bootstrap', 'shared-bootstrap'])
+    assert.equal(planStatus(mode, identityUpgrade, [{ change: { actions: ['delete'] } }], identityUpgradeApproval), 4)
 })
 
 test('runtime settings matching rejects stale authority inputs and the wrong managed identity', () => {

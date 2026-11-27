@@ -79,15 +79,25 @@ expect_invalid_entry 'sensitive-canary' 'expected KEY=VALUE' eof
 )
 
 (
-  export ENTRA_GRANT_RUNTIME_READER_CONSENT=TRUE
+  export ENTRA_GRANT_RUNTIME_READER_CONSENT=TRUE AZ_SQL_ALLOW_IDENTITY_UPGRADE=TRUE
   printf 'ENV_TEST_PLAIN=loaded\n' > "$profile"
   load_env_file "$profile" > "$log"
   [[ -z "$ENTRA_GRANT_RUNTIME_READER_CONSENT" ]] \
     || fail "a profile must not inherit another profile's runtime consent opt-in"
-  printf 'ENTRA_GRANT_RUNTIME_READER_CONSENT=TRUE\n' > "$profile"
+  [[ -z "$AZ_SQL_ALLOW_IDENTITY_UPGRADE" ]] \
+    || fail "a profile must not inherit another profile's SQL identity upgrade approval"
+  printf 'ENTRA_GRANT_RUNTIME_READER_CONSENT=TRUE\nAZ_SQL_ALLOW_IDENTITY_UPGRADE=TRUE\n' > "$profile"
   load_env_file "$profile" > "$log"
   [[ "$ENTRA_GRANT_RUNTIME_READER_CONSENT" == TRUE ]] \
     || fail "an explicit runtime consent opt-in in the selected profile must be retained"
+  [[ "$AZ_SQL_ALLOW_IDENTITY_UPGRADE" == TRUE ]] \
+    || fail "an explicit SQL identity upgrade approval in the selected profile must be retained"
+  printf 'AZ_SQL_ALLOW_IDENTITY_UPGRADE=yes\n' > "$profile"
+  if (load_env_file "$profile") > "$log" 2>&1; then
+    fail "SQL identity upgrade approval must require TRUE or FALSE"
+  fi
+  grep -Fq 'AZ_SQL_ALLOW_IDENTITY_UPGRADE' "$log" \
+    || fail "invalid SQL identity upgrade approval must identify its setting"
 )
 
 az() { echo UNEXPECTED_AZURE_CALL; return 99; }
