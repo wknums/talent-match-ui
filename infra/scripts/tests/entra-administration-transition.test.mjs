@@ -713,6 +713,8 @@ test('managed Terraform stage executes reviewed plans but refuses parent/setting
   const identityChange = { mode: 'managed', address: 'module.sql.azurerm_mssql_server.main[0]', type: 'azurerm_mssql_server',
     change: { actions: ['update'], before: upgradeBefore, after: upgradeAfter,
       after_unknown: { identity: [{ principal_id: true, tenant_id: true }] } } }
+  const unmarkedIdentityChange = { ...identityChange, change: { ...identityChange.change,
+    after_unknown: { identity: [{ principal_id: false, tenant_id: false }] } } }
   const changes = [
     { type: 'azurerm_mssql_server', change: { actions: ['update'], before, after }, allowed: true, stage: 'sql_switched' },
     { type: 'azurerm_mssql_server', change: { actions: ['delete', 'create'], before, after }, allowed: false, stage: 'prepare' },
@@ -728,6 +730,8 @@ test('managed Terraform stage executes reviewed plans but refuses parent/setting
     ...['sql-bootstrap', 'shared-bootstrap', ''].flatMap(planMode => [
       { ...identityChange, allowed: false, stage: 'prepare', planMode },
       { ...identityChange, allowed: true, stage: 'prepare', planMode, approval: 'TRUE' },
+      { ...unmarkedIdentityChange, allowed: false, stage: 'prepare', planMode },
+      { ...unmarkedIdentityChange, allowed: true, stage: 'prepare', planMode, approval: 'TRUE' },
     ]),
   ]
   for (const { allowed, stage, planMode = '', approval = '', ...change } of changes) {

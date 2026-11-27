@@ -638,9 +638,10 @@ let text=""; process.stdin.on("data", c=>text+=c).on("end",()=>{
       (unknown.identity!==undefined && (!Array.isArray(unknown.identity) || unknown.identity.length!==1)) ||
       hasUnknown(Object.fromEntries(Object.entries(identityUnknown)
         .filter(([key])=>!["principal_id","tenant_id"].includes(key))))) return false;
-    return ["principal_id","tenant_id"].every(key=>identityUnknown[key]===true
-      ?identity[key]==null
-      :/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(identity[key]??""));
+    // Computed IDs can be null without unknown markers until the provider applies the update.
+    return ["principal_id","tenant_id"].every(key=>identity[key]==null ||
+      (identityUnknown[key]!==true &&
+        /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(identity[key])));
   };
   const unsafe=(plan.resource_changes??[]).some(change=>{
     if(approvedIdentityUpgrade(change)) return false;

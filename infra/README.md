@@ -395,6 +395,11 @@ For the specific rejected plan that adds only `identity.type = SystemAssigned`:
    The exception works in SQL bootstrap, shared bootstrap and normal preparation.
    It never permits an administrator switch in the same update, replacement of
    an existing identity, or unrelated resource updates.
+   Computed `principal_id` and `tenant_id` may remain null or absent in the plan
+   even when Terraform does not mark them unknown. These unset computed IDs do
+   not invalidate the identity-only upgrade; verify their actual GUIDs after
+   apply as below. Do not enter placeholder IDs or activate directory admin
+   roles to work around a plan-check rejection.
 5. Verify the actual server identity using the profile's SQL coordinates:
 
    ```powershell

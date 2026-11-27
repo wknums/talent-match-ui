@@ -216,6 +216,20 @@ test('identity-only SQL upgrades require explicit preparation approval in every 
   }
 })
 
+test('identity upgrade plans accept unset computed IDs without Terraform unknown markers', () => {
+  for (const mode of ['sql-bootstrap', 'shared-bootstrap', '']) {
+    for (const unknown of [{}, { identity: [{ principal_id: false, tenant_id: false }] }]) {
+      const change = structuredClone(identityUpgrade)
+      change.change.after_unknown = unknown
+      assert.equal(planStatus(mode, change), 4)
+      assert.equal(planStatus(mode, change, [], identityUpgradeApproval), 0)
+      delete change.change.after.identity[0].principal_id
+      delete change.change.after.identity[0].tenant_id
+      assert.equal(planStatus(mode, change, [], identityUpgradeApproval), 0)
+    }
+  }
+})
+
 test('identity upgrade approval never permits replacement, authority drift, other identity changes or unknown settings', () => {
   const mutations = [
     item => { item.change.actions = ['delete', 'create'] },
