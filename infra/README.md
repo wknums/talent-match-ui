@@ -711,6 +711,15 @@ automatic merge.
 For an already deployed environment, backfill available settings without a
 resource plan/apply:
 
+After an SQL-only upgrade, a preflight error about an existing administration
+configuration and missing application/identity coordinates requires this
+backfill, not a new shared foundation. Shared synchronization recovers original
+selected runtime principal IDs from older `identity_stack_a_principal_id` /
+`identity_stack_b_principal_id` outputs when the newer
+`entra_runtime_verification_principal_ids` output is absent. A present but
+invalid verification map remains an error. Existing nonempty profile values,
+administrator selection and ownership flags are preserved.
+
 ```bash
 bash ./infra/scripts/sync-deployment-profile.sh "$ACTIVE_ENV_FILE"
 ./infra/scripts/seed-entra-admin.sh "$ACTIVE_ENV_FILE" check

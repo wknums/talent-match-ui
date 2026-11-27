@@ -169,6 +169,46 @@ describe('generated shared deployment settings', () => {
     expect(result.warnings).toEqual([])
   })
 
+  it('backfills original runtime coordinates from legacy shared outputs for the selected stack', () => {
+    const path = profile('AZ_SQL_REUSE=FALSE\nENTRA_BOOTSTRAP_ADMIN_OBJECT_ID=approved-operator\n')
+    const outputs = sharedOutputs()
+    outputs.identity_stack_b_client_id = output('11111111-1111-4111-8111-111111111111')
+    outputs.identity_stack_b_principal_id = output('22222222-2222-4222-8222-222222222222')
+    delete outputs.identity_stack_a_id
+    synchronizeDeploymentProfile(path, 'shared', { shared: outputs }, { ...configuration, STACK_TARGET: 'stack-b' })
+    const saved = readFileSync(path, 'utf8')
+    expect(saved).toContain('ENTRA_API_APP_CLIENT_ID="api-client"')
+    expect(saved).toContain('ENTRA_API_SERVICE_PRINCIPAL_OBJECT_ID="api-principal"')
+    expect(saved).toContain('ENTRA_STACK_B_CLIENT_ID="spa-b"')
+    expect(saved).toContain('ENTRA_RUNTIME_READER_STACK_B_CLIENT_ID="11111111-1111-4111-8111-111111111111"')
+    expect(saved).toContain('ENTRA_RUNTIME_READER_STACK_B_PRINCIPAL_ID="22222222-2222-4222-8222-222222222222"')
+    expect(saved).not.toMatch(/STACK_A/)
+    expect(saved).toContain('AZ_SQL_REUSE=FALSE\nENTRA_BOOTSTRAP_ADMIN_OBJECT_ID=approved-operator\n')
+  })
+
+  it.each([output('invalid-principal'), output('22222222-2222-4222-8222-222222222222', true)])(
+    'rejects invalid or sensitive legacy runtime principal outputs before writing', principal => {
+      const path = profile('# unchanged\n')
+      const outputs = sharedOutputs()
+      outputs.identity_stack_b_principal_id = principal
+      expect(() => synchronizeDeploymentProfile(path, 'shared', { shared: outputs }, {
+        ...configuration, STACK_TARGET: 'stack-b',
+      })).toThrow('identity_stack_b_principal_id')
+      expect(readFileSync(path, 'utf8')).toBe('# unchanged\n')
+    },
+  )
+
+  it('does not substitute legacy principal outputs for an invalid authoritative verification map', () => {
+    const path = profile('# unchanged\n')
+    const outputs = sharedOutputs()
+    outputs.identity_stack_b_principal_id = output('22222222-2222-4222-8222-222222222222')
+    outputs.entra_runtime_verification_principal_ids = output({ stack_b: '' })
+    expect(() => synchronizeDeploymentProfile(path, 'shared', { shared: outputs }, {
+      ...configuration, STACK_TARGET: 'stack-b',
+    })).toThrow('Selected runtime verification identity output')
+    expect(readFileSync(path, 'utf8')).toBe('# unchanged\n')
+  })
+
   it.each(['sql_server_id', 'sql_server_name', 'sql_database_name', 'sql_server_fqdn'])(
     'rejects missing %s before modifying the profile', key => {
       const path = profile('# unchanged\n')

@@ -82,14 +82,25 @@ function collectUpdates(phase, snapshot, configuration) {
     }
     coordinates(outputs, 'app_service_plan_id', 'Microsoft.Web/serverfarms', 'AZ_APP_SERVICE_PLAN_NAME', 'AZ_APP_SERVICE_PLAN_RG')
 
+    const readers = outputs.entra_runtime_verification_principal_ids
     for (const stack of ['a', 'b']) {
       if (selected(stack)) {
         coordinates(outputs, `identity_stack_${stack}_id`, 'Microsoft.ManagedIdentity/userAssignedIdentities',
           `AZ_IDENTITY_STACK_${stack.toUpperCase()}_NAME`, 'AZ_IDENTITIES_RG')
-        if (entra) copy(outputs, `identity_stack_${stack}_client_id`, `ENTRA_RUNTIME_READER_STACK_${stack.toUpperCase()}_CLIENT_ID`)
+        if (entra) {
+          copy(outputs, `identity_stack_${stack}_client_id`, `ENTRA_RUNTIME_READER_STACK_${stack.toUpperCase()}_CLIENT_ID`)
+          if (readers === undefined) {
+            const name = `identity_stack_${stack}_principal_id`
+            const id = string(outputs, name)
+            if (id !== undefined) {
+              if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id))
+                throw new Error(`Terraform output '${name}' is invalid; the profile was not updated.`)
+              values.set(`ENTRA_RUNTIME_READER_STACK_${stack.toUpperCase()}_PRINCIPAL_ID`, id)
+            }
+          }
+        }
       }
     }
-    const readers = outputs.entra_runtime_verification_principal_ids
     if (entra && readers !== undefined) {
       if (readers.sensitive || !readers.value || typeof readers.value !== 'object' || Array.isArray(readers.value))
         throw new Error('Runtime verification identity output is invalid; the profile was not updated.')
