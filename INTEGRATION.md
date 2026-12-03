@@ -188,6 +188,11 @@ AWReason scoring profile as versioned production inputs.
 - An active job-specific generation instruction overrides the active system
   instruction. If no job override exists, generation uses the active system
   instruction.
+- In Stack B, generating a new scoring prompt from an approved `rubric-v2`
+  uses the latest approved version and its edited category items, not the
+  original extraction text or stale legacy criteria snapshots. This does not
+  rewrite existing prompts, test runs, or completed scoring results; testing
+  and scoring continue to use their selected stored prompt versions.
 - Editing final prompt text creates a new immutable draft version.
 - Changing a stored model or reasoning selection creates a new prompt version.
   Operators must run and approve tests for that exact version/profile before
