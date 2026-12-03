@@ -729,7 +729,7 @@ the endpoint; preserve the intended resource ownership and Terraform state.
 `global.json` selects the stable .NET SDK 10.0.402 feature band, with patch
 roll-forward only. Local builds and the deployment workflow use that same SDK
 selection. `dotnet/Directory.Build.props` aligns Microsoft .NET 10 package
-references to 10.0.13 and audits direct and transitive dependencies at every
+references to 10.0.14 and audits direct and transitive dependencies at every
 severity. `NuGet.Config` explicitly selects the public NuGet vulnerability
 database without changing package download sources. Advisories and unavailable
 audit data fail restore/build rather than being suppressed.
@@ -744,7 +744,7 @@ dotnet list dotnet/TalentMatch.slnx package --vulnerable --include-transitive --
 ```
 
 The Stack B deployment packager publishes a self-contained `linux-x64` application
-with .NET and ASP.NET Core 10.0.13, using the shared `DotNetPatchVersion` pin.
+with .NET and ASP.NET Core 10.0.14, using the shared `DotNetPatchVersion` pin.
 It restores the Release runtime assets explicitly and refuses to package output
 without the bundled runtime. The packager passes `PackageStackB=true`; only the
 server project maps that flag to Linux x64/self-contained settings, leaving the
