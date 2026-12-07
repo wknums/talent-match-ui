@@ -3,6 +3,7 @@ using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Moq;
+using TalentMatch.Application.Prompts.Services;
 using TalentMatch.Application.Jobs.Commands;
 using TalentMatch.Application.Common.Interfaces;
 using TalentMatch.Domain.Entities;
@@ -23,13 +24,16 @@ public class ProcessJobCommandTests
             var applications = new Mock<IApplicationRepository>();
             var batches = new Mock<IScoringBatchRepository>(MockBehavior.Strict);
             var signal = new Mock<IScoringQueueSignal>();
+            var prompts = new Mock<IScoringPromptRepository>();
+            var config = ApprovedConfig();
             jobs.Setup(repo => repo.GetByIdAsync("job-1", It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new Job
                 {
                     Id = "job-1",
-                    CurrentConfigVersionId = "config-1",
-                    ConfigVersions = [new JobConfigVersion { Id = "config-1", RubricApprovalStatus = "approved" }],
+                    CurrentConfigVersionId = config.Id,
+                    ConfigVersions = [config],
                 });
+            ConfigureProductionPrompt(jobs, prompts, config);
             applications.Setup(repo => repo.GetByJobIdAsync("job-1", It.IsAny<CancellationToken>()))
                 .ReturnsAsync(
                 [
@@ -39,7 +43,8 @@ public class ProcessJobCommandTests
                     new Domain.Entities.Application { Id = "test", Status = "Queued", TestRunId = "test-1" },
                 ]);
             var handler = new ProcessJobCommandHandler(jobs.Object, applications.Object, batches.Object,
-                Mock.Of<IServiceScopeFactory>(), Mock.Of<ILogger<ProcessJobCommandHandler>>(), queueSignal: signal.Object);
+                Mock.Of<IServiceScopeFactory>(), Mock.Of<ILogger<ProcessJobCommandHandler>>(),
+                queueSignal: signal.Object, promptRepository: prompts.Object);
 
             var first = await handler.Handle(new ProcessJobCommand("job-1", "prompt-1", 3), CancellationToken.None);
             var second = await handler.Handle(new ProcessJobCommand("job-1", "prompt-1", 3), CancellationToken.None);
@@ -71,10 +76,13 @@ public class ProcessJobCommandTests
             var jobs = new Mock<IJobRepository>();
             var applications = new Mock<IApplicationRepository>();
             var batches = new Mock<IScoringBatchRepository>();
+            var prompts = new Mock<IScoringPromptRepository>();
+            var config = ApprovedConfig();
             var applicationIds = Enumerable.Range(1, 7).Select(i => $"active-{i}").ToArray();
 
             jobs.Setup(x => x.GetByIdAsync("job-1", It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new Job { Id = "job-1", Title = "Test Job" });
+            ConfigureProductionPrompt(jobs, prompts, config);
             applications.Setup(x => x.GetByJobIdAsync("job-1", It.IsAny<CancellationToken>()))
                 .ReturnsAsync(applicationIds.Select(id =>
                     new Domain.Entities.Application { Id = id, JobId = "job-1", Status = "Scoring" }).ToArray());
@@ -93,7 +101,8 @@ public class ProcessJobCommandTests
                 applications.Object,
                 batches.Object,
                 Mock.Of<IServiceScopeFactory>(),
-                Mock.Of<ILogger<ProcessJobCommandHandler>>());
+                Mock.Of<ILogger<ProcessJobCommandHandler>>(),
+                promptRepository: prompts.Object);
 
             var result = await handler.Handle(
                 new ProcessJobCommand("job-1", "prompt-1", 3),
@@ -127,6 +136,8 @@ public class ProcessJobCommandTests
             var jobs = new Mock<IJobRepository>();
             var applications = new Mock<IApplicationRepository>();
             var batches = new Mock<IScoringBatchRepository>();
+            var prompts = new Mock<IScoringPromptRepository>();
+            var config = ApprovedConfig();
             var firstUploadIds = Enumerable.Range(1, 7).Select(i => $"existing-{i}").ToArray();
             var secondUploadIds = Enumerable.Range(1, 7).Select(i => $"new-{i}").ToArray();
             var allApplications = firstUploadIds
@@ -137,6 +148,7 @@ public class ProcessJobCommandTests
 
             jobs.Setup(x => x.GetByIdAsync("job-1", It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new Job { Id = "job-1", Title = "Test Job" });
+            ConfigureProductionPrompt(jobs, prompts, config);
             applications.Setup(x => x.GetByJobIdAsync("job-1", It.IsAny<CancellationToken>()))
                 .ReturnsAsync(allApplications);
             applications.Setup(x => x.GetByIdAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
@@ -168,7 +180,8 @@ public class ProcessJobCommandTests
                 applications.Object,
                 batches.Object,
                 scopeFactory.Object,
-                Mock.Of<ILogger<ProcessJobCommandHandler>>());
+                Mock.Of<ILogger<ProcessJobCommandHandler>>(),
+                promptRepository: prompts.Object);
 
             var result = await handler.Handle(
                 new ProcessJobCommand("job-1", "prompt-1", 3),
@@ -204,4 +217,36 @@ public class ProcessJobCommandTests
             Environment.SetEnvironmentVariable("AWR_PLATFORM_BATCH_SIZE", originalBatchSize);
         }
     }
+
+    private static void ConfigureProductionPrompt(
+        Mock<IJobRepository> jobs,
+        Mock<IScoringPromptRepository> prompts,
+        JobConfigVersion config)
+    {
+        var binding = new ScoringPromptRubricBinding(
+            config.Id, config.VersionNumber, config.RubricJson, config.MustHavesJson, config.DesiredCriteriaJson);
+        prompts.Setup(repo => repo.GetByIdAsync("prompt-1", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ScoringPrompt
+            {
+                Id = "prompt-1",
+                JobId = "job-1",
+                VersionNumber = 1,
+                Status = "production-approved",
+                PromptText = ScoringPromptRubricBinding.AppendOutputContract("prompt", binding),
+                GenerationMetadataJson = ScoringPromptRubricBinding.BindMetadata(null, config),
+            });
+        jobs.Setup(repo => repo.GetConfigVersionsAsync("job-1", It.IsAny<CancellationToken>()))
+            .ReturnsAsync([config]);
+    }
+
+    private static JobConfigVersion ApprovedConfig() => new()
+    {
+        Id = "config-1",
+        JobId = "job-1",
+        VersionNumber = 1,
+        RubricApprovalStatus = "approved",
+        RubricJson = """[{"name":"Skills","weight":1,"description":"Match"}]""",
+        MustHavesJson = "[]",
+        DesiredCriteriaJson = "[]",
+    };
 }

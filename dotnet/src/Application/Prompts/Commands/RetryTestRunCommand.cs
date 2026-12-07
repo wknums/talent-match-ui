@@ -59,6 +59,19 @@ public class RetryTestRunCommandHandler : IRequestHandler<RetryTestRunCommand, P
         if (testRun.Status is not ("scoring_failed" or "pending_scoring" or "scoring" or "pending_review" or "approved" or "rejected"))
             throw new InvalidOperationException($"Test run cannot be retried from status '{testRun.Status}'.");
 
+        var prompt = _promptRepo is null
+            ? null
+            : await _promptRepo.GetByIdAsync(testRun.PromptId, ct);
+        if (prompt is null)
+            throw new InvalidOperationException("The selected prompt is unavailable; legacy test runs are view-only.");
+        _ = await ScoringPromptRubricBinding.RequireApprovedConfigAsync(prompt, _jobRepo, ct);
+        var profile = new ScoringProfile(prompt.ModelId, prompt.ReasoningLevel);
+        if (!profile.Matches(testRun.ModelId, testRun.ReasoningLevel))
+            throw new ScoringProfileMismatchException(
+                $"This test run used '{testRun.ModelId}' / '{testRun.ReasoningLevel}', "
+                + $"but the prompt uses '{profile.ModelId}' / '{profile.ReasoningLevel}'. "
+                + "Create a new prompt version and test run.");
+
         var applicationIds = JsonSerializer.Deserialize<List<string>>(testRun.ApplicationIdsJson) ?? new();
         var forceFullRetest = testRun.Status is "approved" or "rejected";
 
@@ -103,17 +116,6 @@ public class RetryTestRunCommandHandler : IRequestHandler<RetryTestRunCommand, P
         testRun.ReviewNotes = null;
         testRun.ApprovedModelId = null;
         testRun.ApprovedReasoningLevel = null;
-        var prompt = _promptRepo is null
-            ? null
-            : await _promptRepo.GetByIdAsync(testRun.PromptId, ct);
-        var profile = prompt is null
-            ? new ScoringProfile(testRun.ModelId, testRun.ReasoningLevel)
-            : new ScoringProfile(prompt.ModelId, prompt.ReasoningLevel);
-        if (!profile.Matches(testRun.ModelId, testRun.ReasoningLevel))
-            throw new ScoringProfileMismatchException(
-                $"This test run used '{testRun.ModelId}' / '{testRun.ReasoningLevel}', "
-                + $"but the prompt uses '{profile.ModelId}' / '{profile.ReasoningLevel}'. "
-                + "Create a new prompt version and test run.");
         await _testRunRepo.UpdateAsync(testRun, ct);
 
         var testRunId = testRun.Id;
@@ -131,10 +133,11 @@ public class RetryTestRunCommandHandler : IRequestHandler<RetryTestRunCommand, P
             try
             {
                 var job = await jobRepo.GetByIdAsync(jobId);
-                var configVersions = await jobRepo.GetConfigVersionsAsync(jobId);
-                var config = configVersions
-                    .FirstOrDefault(v => v.Id == job?.CurrentConfigVersionId)
-                    ?? configVersions.OrderByDescending(v => v.VersionNumber).FirstOrDefault();
+                var promptRepo = scope.ServiceProvider.GetRequiredService<IScoringPromptRepository>();
+                var selectedPrompt = await promptRepo.GetByIdAsync(promptId)
+                    ?? throw new InvalidOperationException("The selected prompt no longer exists.");
+                var config = await ScoringPromptRubricBinding.RequireApprovedConfigAsync(
+                    selectedPrompt, jobRepo, CancellationToken.None);
                 var runCount = PromptTestRunCount;
                 logger.LogInformation(
                     "Retry test-run {TestRunId}: scoring {ApplicationCount} application(s) with runCount={RunCount}, parallelism={Parallelism}",
@@ -165,7 +168,7 @@ public class RetryTestRunCommandHandler : IRequestHandler<RetryTestRunCommand, P
                         }
 
                         await appMediator.Send(new ScoreApplicationCommand(
-                            appId, jobId, runCount, promptId, job?.JobDescription ?? job?.Title ?? "", config?.RubricJson), token);
+                            appId, jobId, runCount, promptId, job?.JobDescription ?? job?.Title ?? "", config.RubricJson), token);
 
                         app = await scopedAppRepo.GetByIdAsync(appId, token);
                         if (app != null)

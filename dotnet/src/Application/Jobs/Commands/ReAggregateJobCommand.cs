@@ -6,6 +6,7 @@ using TalentMatch.Application.Jobs;
 using TalentMatch.Domain.Entities;
 using TalentMatch.Domain.Interfaces;
 using TalentMatch.Application.Common.Services;
+using TalentMatch.Application.Prompts.Services;
 
 namespace TalentMatch.Application.Jobs.Commands;
 
@@ -17,6 +18,7 @@ public class ReAggregateJobCommandHandler : IRequestHandler<ReAggregateJobComman
 {
     private readonly IJobRepository _jobRepo;
     private readonly IApplicationRepository _appRepo;
+    private readonly IScoringPromptRepository _promptRepo;
     private readonly ILogger<ReAggregateJobCommandHandler> _logger;
     private readonly ICurrentUserService? _currentUser;
     private readonly IOrganizationRepository? _organizationRepository;
@@ -24,12 +26,14 @@ public class ReAggregateJobCommandHandler : IRequestHandler<ReAggregateJobComman
     public ReAggregateJobCommandHandler(
         IJobRepository jobRepo,
         IApplicationRepository appRepo,
+        IScoringPromptRepository promptRepo,
         ILogger<ReAggregateJobCommandHandler> logger,
         ICurrentUserService? currentUser = null,
         IOrganizationRepository? organizationRepository = null)
     {
         _jobRepo = jobRepo;
         _appRepo = appRepo;
+        _promptRepo = promptRepo;
         _logger = logger;
         _currentUser = currentUser;
         _organizationRepository = organizationRepository;
@@ -52,6 +56,18 @@ public class ReAggregateJobCommandHandler : IRequestHandler<ReAggregateJobComman
         var scoredApps = job.Applications
             .Where(a => a.Status is "Completed" or "NeedsManualReview" && a.FinalScore.HasValue)
             .ToList();
+
+        foreach (var app in scoredApps)
+        {
+            var runs = await _appRepo.GetScoringRunsAsync(app.Id, ct);
+            foreach (var run in runs)
+            {
+                var prompt = await _promptRepo.GetByIdAsync(run.PromptVersion, ct);
+                if (prompt is null || ScoringPromptRubricBinding.Read(prompt) is null)
+                    throw new InvalidOperationException(
+                        $"Application {app.Id} has a result tied to a legacy prompt. Re-aggregation is blocked because legacy results are view-only.");
+            }
+        }
 
         int updated = 0;
         foreach (var app in scoredApps)

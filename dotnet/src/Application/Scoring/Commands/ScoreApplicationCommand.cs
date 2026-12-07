@@ -4,6 +4,7 @@ using MediatR;
 using TalentMatch.Application.Common.Interfaces;
 using TalentMatch.Application.Common.Services;
 using TalentMatch.Application.Rubrics.Services;
+using TalentMatch.Application.Prompts.Services;
 using TalentMatch.Domain.Entities;
 using TalentMatch.Domain.Interfaces;
 
@@ -96,6 +97,8 @@ public class ScoreApplicationCommandHandler : IRequestHandler<ScoreApplicationCo
     {
         var prompt = await _promptRepo.GetByIdAsync(request.PromptVersionId, ct)
             ?? throw new InvalidOperationException($"Scoring prompt {request.PromptVersionId} not found");
+        var rubricBinding = ScoringPromptRubricBinding.Require(prompt);
+        ScoringPromptRubricBinding.ValidatePrompt(prompt, rubricBinding);
 
         // Load original document blob (FR-060) — no extraction needed, AWR API handles OCR
         var documents = await _applicationRepo.GetDocumentsAsync(request.ApplicationId, ct);
@@ -108,10 +111,13 @@ public class ScoreApplicationCommandHandler : IRequestHandler<ScoreApplicationCo
         // Resolve placeholders — job description passed in to avoid loading Job with tracked Applications
         var resolvedPrompt = prompt.PromptText
             .Replace("{{JOB_SPEC_TEXT}}", request.JobDescriptionText);
+        var rubricContract = ScoringPromptContract.Read(prompt.PromptText)
+            ?? throw new InvalidOperationException("The selected prompt has no protected scoring contract.");
+        resolvedPrompt = rubricContract.ApplyTo(resolvedPrompt);
         var executionProfile = await ResolveExecutionProfileAsync(prompt, ct);
 
         var (runs, extractedCandidateName) = await ScoreAndParseWithRetryAsync(
-            request, prompt, primaryDoc, docBytes, resolvedPrompt, executionProfile, ct);
+            request, prompt, primaryDoc, docBytes, resolvedPrompt, executionProfile, rubricBinding, rubricContract, ct);
         EngineAggregatedResult? aggregated = null;
 
         if (!request.PersistResults)
@@ -119,7 +125,7 @@ public class ScoreApplicationCommandHandler : IRequestHandler<ScoreApplicationCo
                 runs,
                 aggregated,
                 extractedCandidateName,
-                request.ScoringConfigVersionId);
+                rubricBinding.JobConfigVersionId);
 
         foreach (var run in runs)
         {
@@ -140,7 +146,7 @@ public class ScoreApplicationCommandHandler : IRequestHandler<ScoreApplicationCo
         return new ScoreApplicationResult(
             runs,
             aggregated,
-            ScoringConfigVersionId: request.ScoringConfigVersionId);
+            ScoringConfigVersionId: rubricBinding.JobConfigVersionId);
     }
 
     private async Task<(List<ScoringRun> Runs, string? CandidateName)> ScoreAndParseWithRetryAsync(
@@ -150,6 +156,8 @@ public class ScoreApplicationCommandHandler : IRequestHandler<ScoreApplicationCo
         byte[] docBytes,
         string resolvedPrompt,
         ScoringProfile executionProfile,
+        ScoringPromptRubricBinding rubricBinding,
+        ScoringPromptContract rubricContract,
         CancellationToken ct)
     {
         var failureCount = 0;
@@ -200,7 +208,8 @@ public class ScoreApplicationCommandHandler : IRequestHandler<ScoreApplicationCo
                     run.RawParsedResponseJson = jsonText;
                     run.ParserWarningsJson = BuildParserWarningsJson(parsed.Diagnostics);
                     run.ParserConfidence = parsed.Diagnostics.FallbackParsingActivated ? 0.7 : 1.0;
-                    RemapToRubric(run, request.RubricJson);
+                    rubricContract.Validate(run);
+                    RemapToRubric(run, rubricBinding.RubricJson);
                     runs.Add(run);
                 }
 
@@ -279,7 +288,13 @@ public class ScoreApplicationCommandHandler : IRequestHandler<ScoreApplicationCo
         string modelId = "passthrough-llm",
         string reasoningLevel = "medium")
     {
-        var categoryScores = new Dictionary<string, double>();
+        var categoryScores = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        void AddCategoryScore(string name, double score)
+        {
+            if (!categoryScores.TryAdd(name, score))
+                throw new InvalidDataException($"Scoring response contains duplicate scores for category '{name}'.");
+        }
+
         var evidenceCitations = new List<object>();
         double totalScore = 0;
         string recommendation = "";
@@ -313,7 +328,7 @@ public class ScoreApplicationCommandHandler : IRequestHandler<ScoreApplicationCo
                     if (LooksLikeTotalScore(name))
                         totalScore = val.GetDouble();
                     else
-                        categoryScores[name] = val.GetDouble();
+                        AddCategoryScore(name, val.GetDouble());
                     break;
 
                 case JsonValueKind.String:
@@ -337,7 +352,7 @@ public class ScoreApplicationCommandHandler : IRequestHandler<ScoreApplicationCo
                     var catScore = ExtractNumericField(val);
                     if (catScore.HasValue)
                     {
-                        categoryScores[name] = catScore.Value;
+                        AddCategoryScore(name, catScore.Value);
                         var evidence = ExtractStringField(val);
                         if (!string.IsNullOrWhiteSpace(evidence))
                             evidenceCitations.Add(new { category = name, snippet = evidence });
@@ -352,7 +367,7 @@ public class ScoreApplicationCommandHandler : IRequestHandler<ScoreApplicationCo
                                 var subScore = ExtractNumericField(subProp.Value);
                                 if (subScore.HasValue)
                                 {
-                                    categoryScores[subProp.Name] = subScore.Value;
+                                    AddCategoryScore(subProp.Name, subScore.Value);
                                     // Extract evidence array (case-insensitive)
                                     if (TryGetPropertyCaseInsensitive(subProp.Value, "evidence", out var evArr) && evArr.ValueKind == JsonValueKind.Array)
                                     {
@@ -391,7 +406,7 @@ public class ScoreApplicationCommandHandler : IRequestHandler<ScoreApplicationCo
                                 var catName = ExtractCategoryName(item);
                                 if (catName != null && itemScore.HasValue)
                                 {
-                                    categoryScores[catName] = itemScore.Value;
+                                    AddCategoryScore(catName, itemScore.Value);
                                     // Check for evidence array first (handles { "category": "X", "score": 85, "evidence": ["a", "b"] })
                                     if (TryGetPropertyCaseInsensitive(item, "evidence", out var evElement))
                                     {

@@ -29,9 +29,15 @@ public sealed class SequentialApplicationScorer(
             PersistResults: false,
             ScoringConfigVersionId: work.ScoringConfigVersionId), ct);
 
+        if (work.ScoringConfigVersionId is not null
+            && !string.Equals(work.ScoringConfigVersionId, result.ScoringConfigVersionId, StringComparison.Ordinal))
+            throw new InvalidOperationException("The scored rubric no longer matches the claimed scoring configuration.");
+
         var prepared = finalizer.Prepare(
             work.ApplicationId, result.Runs, work.RunCount,
             work.VarianceThreshold, work.LonglistThreshold, result.CandidateName);
+        if (result.ScoringConfigVersionId is not null)
+            prepared = prepared with { ScoringConfigVersionId = result.ScoringConfigVersionId };
         var finalized = await queue.FinalizeAsync(work.ApplicationId, work.Owner, prepared, ct);
 
         if (!finalized)

@@ -2,6 +2,7 @@ using System.Text.Json;
 using MediatR;
 using TalentMatch.Domain.Entities;
 using TalentMatch.Domain.Interfaces;
+using TalentMatch.Application.Prompts.Services;
 
 namespace TalentMatch.Application.Prompts.Commands;
 
@@ -14,19 +15,23 @@ public class ActivatePromptCommandHandler : IRequestHandler<ActivatePromptComman
 {
     private readonly IScoringPromptRepository _promptRepo;
     private readonly IProcessingEventRepository _eventRepo;
+    private readonly IJobRepository _jobRepo;
 
     public ActivatePromptCommandHandler(
         IScoringPromptRepository promptRepo,
-        IProcessingEventRepository eventRepo)
+        IProcessingEventRepository eventRepo,
+        IJobRepository jobRepo)
     {
         _promptRepo = promptRepo;
         _eventRepo = eventRepo;
+        _jobRepo = jobRepo;
     }
 
     public async Task<ScoringPrompt> Handle(ActivatePromptCommand request, CancellationToken ct)
     {
         var prompt = await _promptRepo.GetByIdAsync(request.PromptId, ct)
             ?? throw new InvalidOperationException("Prompt not found");
+        await ScoringPromptRubricBinding.RequireApprovedConfigAsync(prompt, _jobRepo, ct);
 
         // FR-036: Deactivate the currently active prompt for this job
         var currentActive = await _promptRepo.GetActiveForJobAsync(prompt.JobId, ct);

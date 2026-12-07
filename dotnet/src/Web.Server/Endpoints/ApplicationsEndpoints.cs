@@ -151,7 +151,11 @@ public static class ApplicationsEndpoints
             }
             catch (InvalidOperationException ex)
             {
-                return Results.BadRequest(new { error = ex.Message });
+                return Results.Conflict(new { error = "scoring_result_view_only", message = ex.Message });
+            }
+            catch (InvalidDataException ex)
+            {
+                return Results.BadRequest(new { error = "invalid_scoring_response", message = ex.Message });
             }
         });
 
@@ -200,10 +204,17 @@ public static class ApplicationsEndpoints
 
         appGroup.MapPost("/manual-review", async (string applicationId, SaveManualReviewRequest request, ISender mediator) =>
         {
-            var review = await mediator.Send(new SaveManualReviewCommand(
-                applicationId, request.RubricScoresJson, request.OverallComment,
-                request.AdjustedFinalScore, request.AuditTrailJson, request.HumanEdited, request.FinalDecision));
-            return Results.Ok(review);
+            try
+            {
+                var review = await mediator.Send(new SaveManualReviewCommand(
+                    applicationId, request.RubricScoresJson, request.OverallComment,
+                    request.AdjustedFinalScore, request.AuditTrailJson, request.HumanEdited, request.FinalDecision));
+                return Results.Ok(review);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.Conflict(new { error = "scoring_result_view_only", message = ex.Message });
+            }
         });
     }
 }

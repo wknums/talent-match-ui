@@ -14,6 +14,7 @@ using TalentMatch.Application.Common.Interfaces;
 using TalentMatch.Application.Jobs.Commands;
 using TalentMatch.Application.Jobs.Queries;
 using TalentMatch.Application.Prompts.Queries;
+using TalentMatch.Application.Prompts.Services;
 using TalentMatch.Application.Rubrics.Services;
 using TalentMatch.Domain.Entities;
 using TalentMatch.Domain.Interfaces;
@@ -34,12 +35,40 @@ public sealed class SequentialProcessingEndpointTests
             {
                 Id = "job-1",
                 CurrentConfigVersionId = "config-1",
-                ConfigVersions = [new JobConfigVersion { Id = "config-1", RubricApprovalStatus = "approved" }],
+                ConfigVersions =
+                [
+                    new JobConfigVersion
+                    {
+                        Id = "config-1",
+                        JobId = "job-1",
+                        VersionNumber = 1,
+                        RubricApprovalStatus = "approved",
+                        RubricJson = """[{"name":"Skills","weight":1,"description":"Match"}]""",
+                        MustHavesJson = "[]",
+                        DesiredCriteriaJson = "[]",
+                    },
+                ],
             };
             var jobs = new Mock<IJobRepository>();
             var applications = new Mock<IApplicationRepository>();
+            var prompts = new Mock<IScoringPromptRepository>();
             var signal = new Mock<IScoringQueueSignal>();
             jobs.Setup(repo => repo.GetByIdAsync("job-1", It.IsAny<CancellationToken>())).ReturnsAsync(job);
+            var config = job.ConfigVersions.Single();
+            var binding = new ScoringPromptRubricBinding(
+                config.Id, config.VersionNumber, config.RubricJson, config.MustHavesJson, config.DesiredCriteriaJson);
+            prompts.Setup(repo => repo.GetByIdAsync("prompt-1", It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new ScoringPrompt
+                {
+                    Id = "prompt-1",
+                    JobId = "job-1",
+                    VersionNumber = 1,
+                    Status = "production-approved",
+                    PromptText = ScoringPromptRubricBinding.AppendOutputContract("prompt", binding),
+                    GenerationMetadataJson = ScoringPromptRubricBinding.BindMetadata(null, config),
+                });
+            jobs.Setup(repo => repo.GetConfigVersionsAsync("job-1", It.IsAny<CancellationToken>()))
+                .ReturnsAsync([config]);
             applications.Setup(repo => repo.GetByJobIdAsync("job-1", It.IsAny<CancellationToken>()))
                 .ReturnsAsync(Enumerable.Range(1, 7)
                     .Select(i => new Domain.Entities.Application { Id = $"app-{i}", JobId = "job-1", Status = "Queued" })
@@ -47,7 +76,7 @@ public sealed class SequentialProcessingEndpointTests
             var handler = new ProcessJobCommandHandler(
                 jobs.Object, applications.Object, Mock.Of<IScoringBatchRepository>(),
                 Mock.Of<IServiceScopeFactory>(), NullLogger<ProcessJobCommandHandler>.Instance,
-                queueSignal: signal.Object);
+                queueSignal: signal.Object, promptRepository: prompts.Object);
             var mediator = new Mock<ISender>();
             mediator.Setup(sender => sender.Send(It.IsAny<GetPromptsQuery>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new[] { new ScoringPrompt { Id = "prompt-1", Status = "production-approved" } });

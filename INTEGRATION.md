@@ -189,10 +189,54 @@ AWReason scoring profile as versioned production inputs.
   instruction. If no job override exists, generation uses the active system
   instruction.
 - In Stack B, generating a new scoring prompt from an approved `rubric-v2`
-  uses the latest approved version and its edited category items, not the
-  original extraction text or stale legacy criteria snapshots. This does not
-  rewrite existing prompts, test runs, or completed scoring results; testing
-  and scoring continue to use their selected stored prompt versions.
+  uses the exact current configuration displayed by Edit Job and its edited
+  category items and requirement types, not an older approved version, original
+  extraction text, or stale legacy criteria snapshots. Generation returns
+  HTTP `409` (`current_rubric_required`) if the current configuration is missing,
+  unapproved, or has no rubric categories; save and approve it in Edit Job first.
+  Generation instructions and the mandatory calculation/output contract make
+  the current must-have and desired lists authoritative, including empty lists.
+  Desired qualifications cannot become must-have eligibility gates or contribute
+  to must-have counts or denominators, even when custom generation instructions
+  contain old examples. In the itemized editor, moving or dragging an item into
+  a clearly named Must-have or Desired/Preferred/Optional category updates its
+  requirement type; editing the type moves it to the matching category when
+  necessary. Incompatible edits without a matching category show an error rather
+  than saving contradictory classification. Update Configuration also saves any
+  pending item edit. Previously saved moves into desired categories are honored
+  even if their stored item types still say must-have. An explicit desired item
+  is never promoted merely by an old Must-have category label; mixed or generic
+  category names retain explicit item types.
+  When an itemized rubric has a clearly named Must-have category, only its
+  current `must_have` items become eligibility gates. Experience and role-context
+  items outside that category remain scoring evidence, not implicit gates.
+  Rubrics without a dedicated Must-have category use explicit `must_have` item
+  types; `experience` alone does not make an item mandatory.
+  New prompt versions store a snapshot of the approved configuration in the
+  existing generation metadata. Prompt tests and production scoring use the
+  selected prompt's bound rubric, including its category weights. A previously
+  bound production prompt continues using its own approved rubric until a
+  replacement prompt is tested and approved for production. A SharePoint
+  request retains its confirmation-time configuration; when scoring completes,
+  each active item's used configuration is recorded from the selected prompt,
+  which may differ from the current job configuration and triggers the
+  changed-version notice.
+- Stack B HTTP test, sequential production, and platform scoring enforce the
+  selected prompt's frozen eligibility and category contract. Original
+  job-description placeholders cannot add gates. Missing, extra, or duplicated
+  gate entries and missing, extra, duplicate, or renamed categories fail rather
+  than save misleading scores; category names are compared without regard to
+  case. The HTTP scoring path uses its existing bounded retries. Weighted totals
+  are recalculated using the bound rubric's weights.
+- Existing prompts without a verified rubric binding and their linked scoring
+  history are view-only. They cannot be tested, retried, activated, approved
+  or used for new scoring, and their linked results cannot be manually changed,
+  reparsed or re-aggregated. Create a new prompt version from the approved rubric
+  by generating it or editing a copy, then activate it, run and approve its
+  tests, and approve it for production. Existing prompts and completed runs are
+  not backfilled or rewritten. This binding uses the existing
+  `ScoringPrompts.GenerationMetadataJson` column and requires no new schema
+  migration when the existing application schema is already installed.
 - Editing final prompt text creates a new immutable draft version.
 - Changing a stored model or reasoning selection creates a new prompt version.
   Operators must run and approve tests for that exact version/profile before
@@ -203,7 +247,7 @@ AWReason scoring profile as versioned production inputs.
   the test's execution and approval profiles; unrelated or empty test evidence
   cannot approve a prompt.
 
-The asynchronous platform/queue-worker API is intentionally unchanged.
+The asynchronous platform/queue-worker API's profile fields are unchanged.
 `AWR_MODEL_ID` and `AWR_REASONING_LEVEL` remain its single configured profile,
 and platform submissions continue to use the existing JSON `model` and
 `reasoning` fields. A prompt with a different stored profile is rejected before
@@ -217,12 +261,12 @@ exact approved test-run evidence. It must not filter queued applications
 against `AWR_MODEL_ID` or `AWR_REASONING_LEVEL`; doing so leaves valid
 multi-model HTTP work permanently queued.
 
-Legacy production prompts created before profile discovery may contain the
-sentinel model `passthrough-llm` (or blank profile fields). For HTTP-service
-execution only, Stack B resolves those sentinels through `GET /reasoning-models`
-and uses the backend's advertised default model and reasoning effort. The
-actual resolved values are recorded on each scoring run. Explicit modern
-profiles remain strictly validated against the live catalog.
+Prompts may contain the sentinel model `passthrough-llm` (or blank profile
+fields). For HTTP-service execution only, Stack B resolves those sentinels
+through `GET /reasoning-models` and uses the backend's advertised default
+model and reasoning effort. The actual resolved values are recorded on each
+scoring run. Explicit modern profiles remain strictly validated against the
+live catalog, and every prompt must also have a verified rubric binding.
 
 The application cannot detect an AWReason deployment silently remapping an
 unchanged deployment identifier to a different model. Use stable deployment

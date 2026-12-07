@@ -320,7 +320,7 @@ public sealed class PromptTestRunnerTests : BunitContext
             null,
             null,
             "manual",
-            null,
+            """{"rubricBinding":{"schemaVersion":1}}""",
             null,
             "o3",
             "high");
@@ -471,7 +471,7 @@ public sealed class PromptTestRunnerTests : BunitContext
             null,
             null,
             "manual",
-            null,
+            """{"rubricBinding":{"schemaVersion":1}}""",
             null,
             model,
             reasoning);

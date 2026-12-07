@@ -1,6 +1,8 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.Logging;
+using TalentMatch.Application.Prompts.Services;
 using TalentMatch.Application.Rubrics.Services;
 using TalentMatch.Domain.Entities;
 using TalentMatch.Domain.Interfaces;
@@ -10,7 +12,8 @@ using TalentMatch.Application.Common.Interfaces;
 namespace TalentMatch.Infrastructure.Persistence.Repositories;
 
 public sealed class SequentialScoringQueueRepository(
-    AppDbContext db) : ISequentialScoringQueueRepository
+    AppDbContext db,
+    ILogger<SequentialScoringQueueRepository>? logger = null) : ISequentialScoringQueueRepository
 {
     private const string ExpiredLeaseError = "Sequential scoring lease expired; scoring outcome is unknown. Manual retry is required.";
 
@@ -37,28 +40,13 @@ public sealed class SequentialScoringQueueRepository(
             ct.ThrowIfCancellationRequested();
             var candidates = await (
                 from application in EligibleApplications
-                let scoringConfigVersionId = db.BulkScoringItems
-                    .Where(item => item.ApplicationId == application.Id
-                        && item.ScoringConfigVersionId != null)
-                    .Select(item => item.ScoringConfigVersionId)
-                    .FirstOrDefault() ?? application.Job!.CurrentConfigVersionId
-                join config in db.JobConfigVersions
-                    on scoringConfigVersionId equals config.Id
-                where config.JobId == application.JobId
-                    && config.RubricApprovalStatus.ToLower() == "approved"
-                    && config.ScoringRunCount > 0
-                    && config.RubricJson.Trim() != ""
+                where application.Job != null
                 orderby application.CreatedAt, application.Id
                 select new
                 {
                     ApplicationId = application.Id,
                     application.JobId,
-                    ConfigId = config.Id,
                     JobDescription = application.Job!.JobDescription ?? "",
-                    config.RubricJson,
-                    config.ScoringRunCount,
-                    config.VarianceThreshold,
-                    config.LonglistThreshold,
                     PromptId = db.ScoringPrompts
                         .Where(prompt => prompt.JobId == application.JobId
                             && prompt.Status.ToLower() == "production-approved"
@@ -83,7 +71,35 @@ public sealed class SequentialScoringQueueRepository(
 
             foreach (var candidate in candidates)
             {
-                if (candidate.PromptId is null || !HasRubric(candidate.RubricJson))
+                if (candidate.PromptId is null)
+                    continue;
+
+                var prompt = await db.ScoringPrompts.AsNoTracking()
+                    .FirstOrDefaultAsync(value => value.Id == candidate.PromptId, ct);
+                if (prompt is null)
+                    continue;
+                var promptMetadata = prompt.GenerationMetadataJson;
+                ScoringPromptRubricBinding? binding;
+                try
+                {
+                    binding = ScoringPromptRubricBinding.Read(prompt);
+                    if (binding is null)
+                        continue;
+                    ScoringPromptRubricBinding.ValidatePrompt(prompt, binding);
+                }
+                catch (Exception ex) when (ex is JsonException or InvalidOperationException or InvalidDataException or FormatException)
+                {
+                    logger?.LogWarning(ex,
+                        "Skipping prompt {PromptId} for job {JobId}: its rubric binding or scoring contract is invalid.",
+                        prompt.Id, candidate.JobId);
+                    continue;
+                }
+
+                var boundConfig = await db.JobConfigVersions.AsNoTracking()
+                    .FirstOrDefaultAsync(value => value.Id == binding.JobConfigVersionId, ct);
+                if (boundConfig is null
+                    || !ScoringPromptRubricBinding.MatchesApprovedConfig(binding, candidate.JobId, boundConfig)
+                    || boundConfig.ScoringRunCount <= 0)
                     continue;
 
                 // The snapshot and eligibility are rechecked in the conditional write, not just
@@ -91,25 +107,22 @@ public sealed class SequentialScoringQueueRepository(
                 var updated = await EligibleApplications
                     .Where(application => application.Id == candidate.ApplicationId
                         && (application.Job!.JobDescription ?? "") == candidate.JobDescription
-                        && (db.BulkScoringItems.Any(item =>
-                                item.ApplicationId == application.Id
-                                && item.ScoringConfigVersionId == candidate.ConfigId)
-                            || (!db.BulkScoringItems.Any(item =>
-                                    item.ApplicationId == application.Id
-                                    && item.ScoringConfigVersionId != null)
-                                && application.Job.CurrentConfigVersionId == candidate.ConfigId))
                         && db.JobConfigVersions.Any(config =>
-                            config.Id == candidate.ConfigId
+                            config.Id == binding.JobConfigVersionId
                             && config.JobId == application.JobId
+                            && config.VersionNumber == binding.JobConfigVersionNumber
                             && config.RubricApprovalStatus.ToLower() == "approved"
-                            && config.RubricJson == candidate.RubricJson
-                            && config.ScoringRunCount == candidate.ScoringRunCount
-                            && config.VarianceThreshold == candidate.VarianceThreshold
-                            && config.LonglistThreshold == candidate.LonglistThreshold)
+                            && config.RubricJson == binding.RubricJson
+                            && config.MustHavesJson == binding.MustHavesJson
+                            && config.DesiredCriteriaJson == binding.DesiredCriteriaJson
+                            && config.ScoringRunCount == boundConfig.ScoringRunCount
+                            && config.VarianceThreshold == boundConfig.VarianceThreshold
+                            && config.LonglistThreshold == boundConfig.LonglistThreshold)
                         && db.ScoringPrompts.Any(prompt =>
                             prompt.Id == candidate.PromptId
                             && prompt.JobId == application.JobId
                             && prompt.Status.ToLower() == "production-approved"
+                            && prompt.GenerationMetadataJson == promptMetadata
                             && ((prompt.ModelId == ""
                                     || prompt.ModelId.ToLower() == "passthrough-llm")
                                 || (prompt.ReasoningLevel != ""
@@ -136,9 +149,9 @@ public sealed class SequentialScoringQueueRepository(
                     DetachApplication(candidate.ApplicationId);
                     return new SequentialScoringWork(
                         candidate.ApplicationId, candidate.JobId, owner, candidate.PromptId,
-                        candidate.ScoringRunCount, candidate.JobDescription, candidate.RubricJson,
-                        candidate.VarianceThreshold, candidate.LonglistThreshold,
-                        candidate.ConfigId, until);
+                        boundConfig.ScoringRunCount, candidate.JobDescription, binding.RubricJson,
+                        boundConfig.VarianceThreshold, boundConfig.LonglistThreshold,
+                        binding.JobConfigVersionId, until);
                 }
             }
 
@@ -194,6 +207,9 @@ public sealed class SequentialScoringQueueRepository(
                 return false;
             }
 
+            if (result.ScoringConfigVersionId is not null)
+                await ApplicationRepository.RecordBulkScoringConfigVersionAsync(
+                    db, [applicationId], result.ScoringConfigVersionId, ct);
             await db.SaveChangesAsync(ct);
             return true;
         }, ct, async () =>

@@ -3,6 +3,7 @@ using TalentMatch.Application.Common.Interfaces;
 using TalentMatch.Domain.Entities;
 using TalentMatch.Domain.Interfaces;
 using TalentMatch.Application.Common.Services;
+using TalentMatch.Application.Prompts.Services;
 
 namespace TalentMatch.Application.Applications.Commands;
 
@@ -20,11 +21,16 @@ public class SaveManualReviewCommandHandler : IRequestHandler<SaveManualReviewCo
 {
     private readonly IApplicationRepository _applicationRepository;
     private readonly ICurrentUserService _currentUser;
+    private readonly IScoringPromptRepository _promptRepository;
 
-    public SaveManualReviewCommandHandler(IApplicationRepository applicationRepository, ICurrentUserService currentUser)
+    public SaveManualReviewCommandHandler(
+        IApplicationRepository applicationRepository,
+        ICurrentUserService currentUser,
+        IScoringPromptRepository promptRepository)
     {
         _applicationRepository = applicationRepository;
         _currentUser = currentUser;
+        _promptRepository = promptRepository;
     }
 
     public async Task<ManualReviewData> Handle(SaveManualReviewCommand request, CancellationToken cancellationToken)
@@ -41,6 +47,15 @@ public class SaveManualReviewCommandHandler : IRequestHandler<SaveManualReviewCo
 
         var app = await _applicationRepository.GetByIdAsync(request.ApplicationId, cancellationToken)
             ?? throw new InvalidOperationException($"Application {request.ApplicationId} not found.");
+        var scoringRuns = await _applicationRepository.GetScoringRunsAsync(request.ApplicationId, cancellationToken);
+        if (scoringRuns.Count == 0 && app.FinalScore.HasValue)
+            throw LegacyResultViewOnly();
+        foreach (var run in scoringRuns)
+        {
+            var prompt = await _promptRepository.GetByIdAsync(run.PromptVersion, cancellationToken);
+            if (prompt is null || ScoringPromptRubricBinding.Read(prompt) is null)
+                throw LegacyResultViewOnly();
+        }
 
         var normalizedDecision = NormalizeDecision(request.FinalDecision) ?? app.FinalDecision;
         if (!string.IsNullOrWhiteSpace(normalizedDecision))
@@ -78,6 +93,9 @@ public class SaveManualReviewCommandHandler : IRequestHandler<SaveManualReviewCo
         await _applicationRepository.SetManualReviewAsync(review, cancellationToken);
         return review;
     }
+
+    private static InvalidOperationException LegacyResultViewOnly()
+        => new("This result is tied to a legacy prompt and is view-only. Generate a new prompt version before making scoring changes.");
 
     private static string? NormalizeDecision(string? decision)
     {

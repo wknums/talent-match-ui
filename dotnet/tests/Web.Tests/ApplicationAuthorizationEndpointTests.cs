@@ -1,6 +1,8 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Security.Claims;
 using System.Text.Encodings.Web;
+using System.Text.Json;
 using FluentAssertions;
 using MediatR;
 using Microsoft.AspNetCore.Authentication;
@@ -11,6 +13,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Moq;
+using TalentMatch.Application.Applications.Commands;
 using TalentMatch.Application.Common.Interfaces;
 using TalentMatch.Domain.Entities;
 using TalentMatch.Domain.Interfaces;
@@ -64,6 +67,42 @@ public sealed class ApplicationAuthorizationEndpointTests
         using var response = await client.GetAsync("/api/applications/application-1");
 
         response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    [Fact]
+    public async Task Reparse_InvalidScoringResponse_ReturnsBadRequest()
+    {
+        var applications = new Mock<IApplicationRepository>();
+        applications.Setup(repo => repo.GetByIdAsync("application-1", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Domain.Entities.Application { Id = "application-1", JobId = "job-1" });
+        var jobs = new Mock<IJobRepository>();
+        jobs.Setup(repo => repo.GetByIdAsync("job-1", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Job { Id = "job-1" });
+        var mediator = new Mock<ISender>();
+        mediator.Setup(sender => sender.Send(It.IsAny<ReparseScoringRunCommand>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidDataException("Scoring response categories do not match the selected rubric."));
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddAuthentication("test")
+            .AddScheme<AuthenticationSchemeOptions, TestAuthentication>("test", _ => { });
+        builder.Services.AddAuthorization();
+        builder.Services.AddSingleton(applications.Object);
+        builder.Services.AddSingleton(jobs.Object);
+        builder.Services.AddSingleton(mediator.Object);
+        await using var app = builder.Build();
+        app.UseAuthentication();
+        app.UseAuthorization();
+        app.MapApplicationsEndpoints();
+        await app.StartAsync();
+        using var client = app.GetTestClient();
+
+        using var response = await client.PostAsJsonAsync(
+            "/api/applications/application-1/runs/run-1/reparse", new { rawJson = "{}" });
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+        body.GetProperty("error").GetString().Should().Be("invalid_scoring_response");
+        body.GetProperty("message").GetString().Should().Contain("categories do not match");
     }
 
     private sealed class TestAuthentication(

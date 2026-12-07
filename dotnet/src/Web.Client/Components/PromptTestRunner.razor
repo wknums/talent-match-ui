@@ -37,6 +37,12 @@
         </div>
 
         <div style="margin-bottom: 1rem;">
+            @if (IsLegacyPrompt)
+            {
+                <div role="status" style="padding:0.75rem; margin-bottom:0.75rem; background:#e2e8f0; border-radius:4px;">
+                    This legacy prompt and its existing scoring history are view-only. Edit it to create a new version bound to the approved rubric before testing.
+                </div>
+            }
             @if (CanRunTests)
             {
                 <div style="display:block; font-weight:600; margin-bottom:0.25rem;">Current prompt for new tests</div>
@@ -495,9 +501,33 @@
     private string? sessionRefreshMessage;
     private PromptProfileStatusDto? profileStatus;
     private ScoringPromptDto? CurrentPrompt => ActivePrompt;
+    private bool IsLegacyPrompt => CurrentPrompt is null || !HasRubricBinding(CurrentPrompt.GenerationMetadataJson);
     private bool CanRunTests => CurrentPrompt is not null
+        && !IsLegacyPrompt
         && (string.Equals(CurrentPrompt.Status, "active", StringComparison.OrdinalIgnoreCase)
             || string.Equals(CurrentPrompt.Status, "production-approved", StringComparison.OrdinalIgnoreCase));
+
+    private static bool HasRubricBinding(string? metadataJson)
+    {
+        if (string.IsNullOrWhiteSpace(metadataJson))
+            return false;
+        try
+        {
+            using var document = JsonDocument.Parse(metadataJson);
+            return document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.EnumerateObject().Any(property =>
+                    string.Equals(property.Name, "rubricBinding", StringComparison.OrdinalIgnoreCase)
+                    && property.Value.ValueKind == JsonValueKind.Object
+                    && property.Value.EnumerateObject().Any(item =>
+                        string.Equals(item.Name, "schemaVersion", StringComparison.OrdinalIgnoreCase)
+                        && item.Value.ValueKind == JsonValueKind.Number
+                        && item.Value.GetInt32() == 1));
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
 
     protected override async Task OnParametersSetAsync()
     {

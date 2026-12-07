@@ -28,6 +28,8 @@ public interface IApplicationRepository
     Task<bool> DocumentExistsAsync(string documentId, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<ApplicationDocument>> GetDocumentsAsync(string applicationId, CancellationToken cancellationToken = default);
     Task SetDocumentBlobReferenceAsync(string documentId, string blobUri, string contentSha256, CancellationToken cancellationToken = default);
+    Task RecordBulkScoringConfigVersionAsync(
+        IReadOnlyCollection<string> applicationIds, string scoringConfigVersionId, CancellationToken cancellationToken = default);
     Task AddScoringRunAsync(ScoringRun run, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<ScoringRun>> GetScoringRunsAsync(string applicationId, CancellationToken cancellationToken = default);
     Task<ScoringRun?> GetScoringRunByIdAsync(string scoringRunId, CancellationToken cancellationToken = default);

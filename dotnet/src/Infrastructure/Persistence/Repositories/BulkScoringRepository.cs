@@ -1569,10 +1569,19 @@ public sealed class BulkScoringRepository(AppDbContext context, TimeProvider clo
     {
         var persisted = await context.BulkScoringItems.AsNoTracking().SingleAsync(i => i.Id == item.Id, ct);
         var countsChanged = persisted.Status != item.Status || persisted.SizeBytes != item.SizeBytes;
+        var alreadyHandedOff = persisted.HandedOffAt is not null;
+        var persistedScoringConfigVersionId = persisted.ScoringConfigVersionId;
         var tracked = context.BulkScoringItems.Local.FirstOrDefault(i => i.Id == item.Id) ?? persisted;
         if (context.Entry(tracked).State == EntityState.Detached)
             context.Attach(tracked);
         context.Entry(tracked).CurrentValues.SetValues(item);
+        if (alreadyHandedOff)
+        {
+            var version = context.Entry(tracked).Property(i => i.ScoringConfigVersionId);
+            version.CurrentValue = persistedScoringConfigVersionId;
+            version.OriginalValue = persistedScoringConfigVersionId;
+            version.IsModified = false;
+        }
         if (persisted.LeaseOwner == item.LeaseOwner && persisted.LeaseUntil > item.LeaseUntil)
             tracked.LeaseUntil = persisted.LeaseUntil;
         return countsChanged;

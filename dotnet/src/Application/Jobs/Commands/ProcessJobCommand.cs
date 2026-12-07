@@ -87,24 +87,19 @@ public class ProcessJobCommandHandler : IRequestHandler<ProcessJobCommand, Proce
 
         await JobAuthorization.EnsureCanMutateAsync(
             job, _currentUser, _organizationRepository, ct);
-        if (_promptRepository is not null && _profileGuard is not null)
-        {
-            var prompt = await _promptRepository.GetByIdAsync(request.ProductionPromptId, ct)
-                ?? throw new InvalidOperationException("Production prompt not found.");
-            if (prompt.JobId != request.JobId || prompt.Status != "production-approved")
-                throw new InvalidOperationException("The selected prompt is not production-approved for this job.");
+        var prompt = await (_promptRepository
+                ?? throw new InvalidOperationException("The scoring prompt repository is not registered."))
+            .GetByIdAsync(request.ProductionPromptId, ct)
+            ?? throw new InvalidOperationException("Production prompt not found.");
+        if (prompt.JobId != request.JobId || prompt.Status != "production-approved")
+            throw new InvalidOperationException("The selected prompt is not production-approved for this job.");
+        await ScoringPromptRubricBinding.RequireApprovedConfigAsync(prompt, _jobRepo, ct);
+        if (_profileGuard is not null)
             await _profileGuard.EnsureProductionReadyAsync(prompt, ct);
-        }
-
-        var config = job.ConfigVersions.FirstOrDefault(v => v.Id == job.CurrentConfigVersionId)
-            ?? job.ConfigVersions.OrderByDescending(v => v.VersionNumber).FirstOrDefault();
 
         var applications = await _applicationRepo.GetByJobIdAsync(request.JobId, ct);
         if (ResolveScoringMode() == "sequential")
         {
-            if (!string.Equals(config?.RubricApprovalStatus, "approved", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("Approve the job rubric before processing applications.");
-
             var queued = applications.Count(application => application.Status == "Queued" && application.TestRunId is null);
             (_queueSignal ?? throw new InvalidOperationException("The sequential scoring pool is not registered.")).Pulse();
             _logger.LogInformation("Job {JobId}: notified the scoring pool of {Queued} queued application(s).",

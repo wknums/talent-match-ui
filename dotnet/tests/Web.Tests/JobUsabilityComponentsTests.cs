@@ -14,6 +14,11 @@ namespace TalentMatch.Web.Tests;
 
 public sealed class JobUsabilityComponentsTests : BunitContext
 {
+    public JobUsabilityComponentsTests()
+    {
+        Services.AddSingleton(PublicAuthConfiguration.Simple("http://localhost/"));
+    }
+
     [Fact]
     public void ReasoningProfileFieldsRenderAllBackendSupportedEfforts()
     {
@@ -392,6 +397,62 @@ public sealed class JobUsabilityComponentsTests : BunitContext
         closeCount.Should().Be(1);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CreateJobDialog_UpdateConfiguration_CommitsFinalRubricClassification(bool previouslyMoved)
+    {
+        JSInterop.Mode = JSRuntimeMode.Loose;
+        UpdateConfigDto? saved = null;
+        using var httpClient = new HttpClient(new RoutingHandler(request =>
+        {
+            if (request.Method == HttpMethod.Put && request.RequestUri!.AbsolutePath == "/api/jobs/job-1/config")
+            {
+                saved = request.Content!.ReadFromJsonAsync<UpdateConfigDto>().GetAwaiter().GetResult();
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            }
+            return JsonResponse(Array.Empty<object>());
+        })) { BaseAddress = new Uri("http://localhost/") };
+        Services.AddSingleton(new ApiClient(httpClient));
+        Services.AddSingleton(PublicAuthConfiguration.Simple("http://localhost/"));
+        var job = new JobDto("job-1", "JOB-1", "Engineer", "Engineering", "Example",
+            DateTime.UtcNow, "active", "config-1", null, null, DateTime.UtcNow);
+        var config = new JobConfigDto(
+            """
+            {
+              "schemaVersion":"rubric-v2",
+              "categories":[{"id":"skills","name":"Skills","weight":1,"order":0}],
+              "items":[
+                {"id":"sql","categoryId":"skills","text":"SQL","requirementType":"must_have","order":0,"sourceText":"Mandatory original SQL"},
+                {"id":"experience","categoryId":"skills","text":"Team experience","requirementType":"experience","order":1}
+              ]
+            }
+            """, """["SQL"]""", "[]", 3, "median", 70, 85, 15, "approved", Id: "config-1");
+        if (previouslyMoved)
+            config = config with { RubricJson = config.RubricJson!.Replace("\"Skills\"", "\"Desired Qualifications\"") };
+        var cut = Render<CreateJobDialog>(parameters => parameters
+            .Add(component => component.Visible, true)
+            .Add(component => component.EditingJob, job)
+            .Add(component => component.EditingConfig, config));
+
+        if (!previouslyMoved)
+        {
+            cut.Find("button[data-edit-item='sql']").Click();
+            cut.Find("select:not([data-move-select])").Change("desired");
+        }
+        cut.FindAll("button").Single(button => button.TextContent.Trim() == "Update Configuration").Click();
+
+        cut.WaitForAssertion(() =>
+        {
+            saved.Should().NotBeNull();
+            saved!.RubricApprovalStatus.Should().Be("approved");
+            using var rubric = System.Text.Json.JsonDocument.Parse(saved.RubricJson!);
+            rubric.RootElement.GetProperty("items")[0].GetProperty("requirementType").GetString().Should().Be("desired");
+            saved.MustHavesJson.Should().BeNull();
+            saved.DesiredCriteriaJson.Should().Contain("SQL").And.NotContain("Mandatory original SQL");
+        });
+    }
+
     [Fact]
     public void CreateJobDialog_SectionsCanCollapseAndMove()
     {
@@ -431,8 +492,8 @@ public sealed class JobUsabilityComponentsTests : BunitContext
     {
         var prompts = new[]
         {
-            new ScoringPromptDto("prompt-2", "job-1", 2, "Second", "active", DateTime.UtcNow, DateTime.UtcNow, "admin", null, null, "generated", null),
-            new ScoringPromptDto("prompt-1", "job-1", 1, "First", "inactive", DateTime.UtcNow, DateTime.UtcNow, "admin", null, null, "generated", null),
+            new ScoringPromptDto("prompt-2", "job-1", 2, "Second", "active", DateTime.UtcNow, DateTime.UtcNow, "admin", null, null, "generated", """{"rubricBinding":{"schemaVersion":1}}"""),
+            new ScoringPromptDto("prompt-1", "job-1", 1, "First", "inactive", DateTime.UtcNow, DateTime.UtcNow, "admin", null, null, "generated", """{"rubricBinding":{"schemaVersion":1}}"""),
         };
         using var httpClient = new HttpClient(new RoutingHandler(request =>
             JsonResponse(prompts))) { BaseAddress = new Uri("http://localhost/") };
@@ -533,8 +594,8 @@ public sealed class JobUsabilityComponentsTests : BunitContext
         var activationRequests = 0;
         var prompts = new[]
         {
-            new ScoringPromptDto("prompt-2", "job-1", 2, "Current", "active", DateTime.UtcNow, DateTime.UtcNow, "admin", null, null, "generated", null, null, "o3", "high"),
-            new ScoringPromptDto("prompt-1", "job-1", 1, "Draft", "draft", DateTime.UtcNow, DateTime.UtcNow, "admin", null, null, "manual", null, null, "o3", "maximum"),
+            new ScoringPromptDto("prompt-2", "job-1", 2, "Current", "active", DateTime.UtcNow, DateTime.UtcNow, "admin", null, null, "generated", """{"rubricBinding":{"schemaVersion":1}}""", null, "o3", "high"),
+            new ScoringPromptDto("prompt-1", "job-1", 1, "Draft", "draft", DateTime.UtcNow, DateTime.UtcNow, "admin", null, null, "manual", """{"rubricBinding":{"schemaVersion":1}}""", null, "o3", "maximum"),
         };
         using var httpClient = new HttpClient(new RoutingHandler(request =>
         {
@@ -584,7 +645,7 @@ public sealed class JobUsabilityComponentsTests : BunitContext
         var prompt = new ScoringPromptDto(
             "prompt-1", "job-1", 1, "Prompt", "active",
             DateTime.UtcNow, DateTime.UtcNow, "admin", 4, "Original",
-            "manual", null, null, "o3", "high");
+            "manual", """{"rubricBinding":{"schemaVersion":1}}""", null, "o3", "high");
         using var httpClient = new HttpClient(new RoutingHandler(request =>
         {
             var path = request.RequestUri!.AbsolutePath;
@@ -642,7 +703,7 @@ public sealed class JobUsabilityComponentsTests : BunitContext
             null,
             null,
             "manual",
-            null,
+            """{"rubricBinding":{"schemaVersion":1}}""",
             null,
             "gpt-5.6-luna",
             "high");
@@ -658,7 +719,7 @@ public sealed class JobUsabilityComponentsTests : BunitContext
             null,
             null,
             "manual",
-            null,
+            """{"rubricBinding":{"schemaVersion":1}}""",
             null,
             "o3",
             "high",

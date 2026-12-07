@@ -1,6 +1,7 @@
 using MediatR;
 using TalentMatch.Domain.Entities;
 using TalentMatch.Domain.Interfaces;
+using TalentMatch.Application.Prompts.Services;
 
 namespace TalentMatch.Application.Prompts.Commands;
 
@@ -27,6 +28,9 @@ public class RatePromptCommandHandler : IRequestHandler<RatePromptCommand, Scori
 
         var prompt = await _promptRepo.GetByIdAsync(request.PromptId, ct)
             ?? throw new InvalidOperationException("Prompt not found");
+        if (ScoringPromptRubricBinding.Read(prompt) is null)
+            throw new InvalidOperationException(
+                $"Prompt v{prompt.VersionNumber} is a legacy prompt and is view-only. Create a new prompt version to continue.");
 
         if (request.Rating.HasValue)
             prompt.Rating = request.Rating.Value;

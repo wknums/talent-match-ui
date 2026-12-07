@@ -3,6 +3,7 @@ using System.Data.Common;
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using TalentMatch.Domain.Entities;
+using TalentMatch.Domain.Entities.BulkScoringRequests;
 using TalentMatch.Domain.Interfaces;
 
 namespace TalentMatch.Infrastructure.Persistence.Repositories;
@@ -640,6 +641,23 @@ public class ApplicationRepository : IApplicationRepository
         }
 
         return columns;
+    }
+
+    public async Task RecordBulkScoringConfigVersionAsync(
+        IReadOnlyCollection<string> applicationIds, string scoringConfigVersionId, CancellationToken ct = default)
+        => await RecordBulkScoringConfigVersionAsync(_context, applicationIds, scoringConfigVersionId, ct);
+
+    internal static Task<int> RecordBulkScoringConfigVersionAsync(
+        AppDbContext context, IReadOnlyCollection<string> applicationIds, string scoringConfigVersionId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(scoringConfigVersionId);
+        return context.BulkScoringItems
+            .Where(item => item.ApplicationId != null
+                && applicationIds.Contains(item.ApplicationId)
+                && item.Status == BulkItemStatus.Scoring
+                && item.HandedOffAt != null)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(item => item.ScoringConfigVersionId, scoringConfigVersionId), ct);
     }
 
     public async Task AddScoringRunAsync(ScoringRun run, CancellationToken ct = default)

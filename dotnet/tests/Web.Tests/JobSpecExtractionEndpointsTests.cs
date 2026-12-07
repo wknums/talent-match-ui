@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using FluentAssertions;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -8,8 +9,10 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Moq;
 using TalentMatch.Application.Common.Interfaces;
 using TalentMatch.Application.JobExtraction.Services;
+using TalentMatch.Application.Prompts.Commands;
 using TalentMatch.Domain.Entities;
 using TalentMatch.Infrastructure.Persistence;
 
@@ -74,6 +77,139 @@ public sealed class JobSpecExtractionEndpointsTests
             .Contain("invalid_weight_total");
     }
 
+    [Theory]
+    [InlineData("approved", false, "default")]
+    [InlineData("approved", true, "default")]
+    [InlineData("approved", false, "system")]
+    [InlineData("approved", true, "system")]
+    [InlineData("approved", false, "job")]
+    [InlineData("approved", true, "job")]
+    [InlineData("draft", true, "job")]
+    public async Task EditedRubric_GenerationUsesSavedRequirementTypesOrRequiresApproval(
+        string approvalStatus, bool reclassifyAll, string instructionScope)
+    {
+        string? generationContext = null;
+        string? generationInstruction = null;
+        var llm = new Mock<ILlmProxyService>(MockBehavior.Strict);
+        llm.Setup(service => service.SendPromptAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<ScoringProfile>(), It.IsAny<CancellationToken>()))
+            .Callback<string, string, ScoringProfile, CancellationToken>((instruction, context, _, _) =>
+            {
+                generationInstruction = instruction;
+                generationContext = context;
+            })
+            .ReturnsAsync("Evaluate using the current approved rubric.");
+        using var factory = new ExtractionFactory("", llm.Object);
+        using var client = factory.CreateAuthenticatedClient();
+        await LoginAsAdmin(client);
+
+        var rubric = JsonNode.Parse("""
+            {
+              "schemaVersion":"rubric-v2",
+              "categories":[{"id":"skills","name":"Skills","weight":1,"description":"SQL and Python required","order":0}],
+              "items":[
+                {"id":"sql","categoryId":"skills","text":"SQL","requirementType":"must_have","order":0,"sourceText":"Mandatory SQL"},
+                {"id":"python","categoryId":"skills","text":"Python","requirementType":"must_have","order":1,"sourceText":"Mandatory Python"}
+              ]
+            }
+            """)!;
+        var original = new JobConfigVersion
+        {
+            Id = "config-original", JobId = "job-1", RubricApprovalStatus = "approved",
+            RubricJson = rubric.ToJsonString(), MustHavesJson = """["SQL","Python"]"""
+        };
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            await db.PromptGenerationInstructions.ExecuteUpdateAsync(setters =>
+                setters.SetProperty(instruction => instruction.Status, "inactive"));
+            db.Jobs.Add(new Job
+            {
+                Id = "job-1", JobCode = "JOB-1", Title = "Engineer", Department = "Engineering",
+                Organisation = "Example", CurrentConfigVersionId = original.Id, ConfigVersions = [original]
+            });
+            if (instructionScope is "system" or "job")
+            {
+                db.PromptGenerationInstructions.AddRange(
+                    new PromptGenerationInstruction
+                    {
+                        Id = "system-old", VersionNumber = 1, Status = "inactive",
+                        InstructionText = "Retired system instruction."
+                    },
+                    new PromptGenerationInstruction
+                    {
+                        Id = "system-updated", VersionNumber = 2, Status = "active",
+                        InstructionText = "Updated system instruction. Example: two mandatory gates, SQL and Python.",
+                        ModelId = "o3", ReasoningLevel = "high"
+                    });
+            }
+            if (instructionScope == "job")
+                db.PromptGenerationInstructions.Add(new PromptGenerationInstruction
+                {
+                    Id = "job-custom", JobId = "job-1", VersionNumber = 1, Status = "active",
+                    InstructionText = "Custom job instruction. Example: two mandatory gates, SQL and Python.",
+                    ModelId = "o3", ReasoningLevel = "high"
+                });
+            await db.SaveChangesAsync();
+        }
+
+        rubric["items"]![0]!["requirementType"] = "desired";
+        if (reclassifyAll)
+            rubric["items"]![1]!["requirementType"] = "desired";
+        var update = await client.PutAsJsonAsync("/api/jobs/job-1/config", new
+        {
+            RubricJson = rubric.ToJsonString(),
+            MustHavesJson = original.MustHavesJson,
+            DesiredCriteriaJson = "[]",
+            ScoringRunCount = 3, AggregationStrategy = "median",
+            LonglistThreshold = 70, ShortlistThreshold = 85, VarianceThreshold = 15,
+            ExpectedConfigVersionId = original.Id, RubricApprovalStatus = approvalStatus
+        });
+        update.StatusCode.Should().Be(HttpStatusCode.OK);
+        var edited = await client.GetFromJsonAsync<JsonElement>("/api/jobs/job-1/config");
+        edited.GetProperty("rubricJson").GetString().Should().Be(rubric.ToJsonString());
+
+        var response = await client.PostAsJsonAsync("/api/jobs/job-1/prompts/generate",
+            new { ModelId = "o3", ReasoningLevel = "high" });
+        if (approvalStatus == "draft")
+        {
+            response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+            var error = await response.Content.ReadFromJsonAsync<JsonElement>();
+            error.GetProperty("error").GetString().Should().Be("current_rubric_required");
+            error.GetProperty("message").GetString().Should().Contain("Approve the current rubric");
+            generationContext.Should().BeNull();
+        }
+        else
+        {
+            response.StatusCode.Should().Be(HttpStatusCode.Created);
+            using var context = JsonDocument.Parse(generationContext!);
+            context.RootElement.GetProperty("jobConfigVersionId").GetString()
+                .Should().Be(edited.GetProperty("id").GetString());
+            context.RootElement.GetProperty("mustHaves").GetArrayLength().Should().Be(reclassifyAll ? 0 : 1);
+            context.RootElement.GetProperty("desiredCriteria").GetArrayLength().Should().Be(reclassifyAll ? 2 : 1);
+            var prompt = await response.Content.ReadFromJsonAsync<JsonElement>();
+            var expectedInstruction = instructionScope switch
+            {
+                "system" => "Updated system instruction.",
+                "job" => "Custom job instruction.",
+                _ => GeneratePromptCommandHandler.DefaultGenerationInstruction
+            };
+            generationInstruction.Should().StartWith(expectedInstruction).And.NotContain("Retired system instruction.");
+            if (instructionScope == "job")
+                generationInstruction.Should().NotContain("Updated system instruction.");
+            var expectedInstructionId = instructionScope switch
+            {
+                "system" => "system-updated",
+                "job" => "job-custom",
+                _ => null
+            };
+            prompt.GetProperty("generationInstructionVersionId").GetString().Should().Be(expectedInstructionId);
+            prompt.GetProperty("promptText").GetString()
+                .Should().Contain($"There are exactly {(reclassifyAll ? 0 : 1)} must-have eligibility gates")
+                .And.NotContain("Mandatory SQL").And.NotContain("Mandatory Python");
+        }
+    }
+
     private static string TestFixture(string fileName)
         => File.ReadAllText(Path.Combine(FindRepositoryRoot(), "specs", "001-dynamic-rubric-editor", "contracts", "fixtures", fileName));
 
@@ -104,11 +240,13 @@ public sealed class JobSpecExtractionEndpointsTests
     private sealed class ExtractionFactory : WebApplicationFactory<Program>
     {
         private readonly string _rawResponse;
+        private readonly ILlmProxyService? _llm;
         private SqliteConnection? _connection;
 
-        public ExtractionFactory(string rawResponse)
+        public ExtractionFactory(string rawResponse, ILlmProxyService? llm = null)
         {
             _rawResponse = rawResponse;
+            _llm = llm;
         }
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -119,6 +257,11 @@ public sealed class JobSpecExtractionEndpointsTests
                 services.RemoveAll<DbContextOptions<AppDbContext>>();
                 services.RemoveAll<IJobSpecExtractionTransport>();
                 services.RemoveAll<IReasoningModelCatalog>();
+                if (_llm is not null)
+                {
+                    services.RemoveAll<ILlmProxyService>();
+                    services.AddSingleton(_llm);
+                }
 
                 _connection = new SqliteConnection("Data Source=:memory:");
                 _connection.Open();

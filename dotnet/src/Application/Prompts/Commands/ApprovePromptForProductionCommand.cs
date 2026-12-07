@@ -17,17 +17,20 @@ public class ApprovePromptForProductionCommandHandler : IRequestHandler<ApproveP
     private readonly IScoringPromptRepository _promptRepo;
     private readonly IPromptTestRunRepository _testRunRepo;
     private readonly IProcessingEventRepository _eventRepo;
+    private readonly IJobRepository _jobRepo;
     private readonly IScoringProfileProvider? _profileProvider;
 
     public ApprovePromptForProductionCommandHandler(
         IScoringPromptRepository promptRepo,
         IPromptTestRunRepository testRunRepo,
         IProcessingEventRepository eventRepo,
+        IJobRepository jobRepo,
         IScoringProfileProvider? profileProvider = null)
     {
         _promptRepo = promptRepo;
         _testRunRepo = testRunRepo;
         _eventRepo = eventRepo;
+        _jobRepo = jobRepo;
         _profileProvider = profileProvider;
     }
 
@@ -35,6 +38,7 @@ public class ApprovePromptForProductionCommandHandler : IRequestHandler<ApproveP
     {
         var prompt = await _promptRepo.GetByIdAsync(request.PromptId, ct)
             ?? throw new InvalidOperationException("Prompt not found");
+        await ScoringPromptRubricBinding.RequireApprovedConfigAsync(prompt, _jobRepo, ct);
 
         var profile = new ScoringProfile(prompt.ModelId, prompt.ReasoningLevel);
         if (string.IsNullOrWhiteSpace(profile.ModelId)

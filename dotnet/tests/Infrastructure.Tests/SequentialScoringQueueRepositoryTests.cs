@@ -6,9 +6,12 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.Logging;
 using TalentMatch.Application.Common.Services;
 using TalentMatch.Application.Common.Interfaces;
+using TalentMatch.Application.Prompts.Services;
 using TalentMatch.Domain.Entities;
+using TalentMatch.Domain.Entities.BulkScoringRequests;
 using TalentMatch.Infrastructure.Persistence;
 using TalentMatch.Infrastructure.Persistence.Repositories;
 using ApplicationEntity = TalentMatch.Domain.Entities.Application;
@@ -145,13 +148,158 @@ public sealed class SequentialScoringQueueRepositoryTests
         work!.ApplicationId.Should().Be(oldest);
         work.RunCount.Should().Be(3);
         work.JobDescription.Should().Be("Approved job description");
-        work.RubricJson.Should().Be("""[{"name":"Experience","weight":100}]""");
+        work.RubricJson.Should().Be("""[{"name":"Experience","weight":1}]""");
         work.VarianceThreshold.Should().Be(12);
         work.LonglistThreshold.Should().Be(65);
         (await context.ScoringPrompts.SingleAsync(prompt => prompt.Id == work.PromptVersionId))
             .Status.Should().Be("production-approved");
         (await queue.TryClaimAsync("next", DateTime.UtcNow, Lease))!.ApplicationId.Should().Be(newest);
         (await queue.TryClaimAsync("last", DateTime.UtcNow, Lease)).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Claim_UsesPromptBoundConfigurationWhenJobHasNoCurrentPointer()
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        await database.SeedAsync();
+        await using (var setup = database.Open())
+        {
+            await setup.Jobs.ExecuteUpdateAsync(setters =>
+                setters.SetProperty(job => job.CurrentConfigVersionId, (string?)null));
+        }
+        await using var context = database.Open();
+
+        var work = await new SequentialScoringQueueRepository(context)
+            .TryClaimAsync("owner", DateTime.UtcNow, Lease);
+
+        work.Should().NotBeNull();
+        work!.ScoringConfigVersionId.Should().Be(await context.JobConfigVersions
+            .Select(config => config.Id)
+            .SingleAsync());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Claim_LogsAndSkipsAnInvalidPromptWithoutBlockingOtherJobs(bool invalidMetadata)
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        var invalidId = await database.SeedAsync(createdAt: DateTime.UtcNow.AddHours(-1));
+        var validId = await database.SeedAsync();
+        await using (var setup = database.Open())
+        {
+            var jobId = await setup.Applications.Where(application => application.Id == invalidId)
+                .Select(application => application.JobId).SingleAsync();
+            var prompt = await setup.ScoringPrompts.SingleAsync(value => value.JobId == jobId);
+            if (invalidMetadata)
+                prompt.GenerationMetadataJson = "{";
+            else
+                prompt.PromptText = "No protected contract";
+            await setup.SaveChangesAsync();
+        }
+        await using var context = database.Open();
+        var logger = new QueueLogger();
+
+        var work = await new SequentialScoringQueueRepository(context, logger)
+            .TryClaimAsync("owner", DateTime.UtcNow, Lease);
+
+        work!.ApplicationId.Should().Be(validId);
+        (await context.Applications.AsNoTracking().SingleAsync(application => application.Id == invalidId))
+            .Status.Should().Be("Queued");
+        logger.Warnings.Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task Finalize_RecordsPromptBoundConfigurationForSharePointItemWithoutChangingHistoricalItems()
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        var applicationId = await database.SeedAsync();
+        string boundConfigId;
+        string currentConfigId;
+        string requestId;
+        await using (var setup = database.Open())
+        {
+            var job = await setup.Jobs.SingleAsync();
+            var boundConfig = await setup.JobConfigVersions.SingleAsync();
+            boundConfigId = boundConfig.Id;
+            var currentConfig = new JobConfigVersion
+            {
+                JobId = job.Id,
+                VersionNumber = boundConfig.VersionNumber + 1,
+                RubricApprovalStatus = "approved",
+                RubricJson = """[{"name":"New rubric","weight":1}]""",
+            };
+            currentConfigId = currentConfig.Id;
+            job.CurrentConfigVersionId = currentConfigId;
+            setup.JobConfigVersions.Add(currentConfig);
+
+            var request = new BulkScoringRequest
+            {
+                JobId = job.Id,
+                OwnerActorId = "actor",
+                Status = BulkRequestStatus.Active,
+                SourceKind = BulkSourceKind.SharePoint,
+                CapturedScoringConfigVersionId = currentConfigId,
+                MaxFilesPerRequest = 2,
+                MaxBytesPerFile = 100,
+                MaxTotalBytes = 1_048_576,
+                DiscoveryStepMaxFiles = 2,
+                DiscoveryStepMaxEntries = 2,
+                DiscoveryStepMaxSeconds = 1,
+            };
+            requestId = request.Id;
+            var documentId = await setup.ApplicationDocuments.Select(document => document.Id).SingleAsync();
+            var active = new BulkScoringItem
+            {
+                RequestId = request.Id,
+                SourceDriveItemId = "active",
+                Status = BulkItemStatus.Scoring,
+                ScoringConfigVersionId = currentConfigId,
+                HandedOffAt = DateTime.UtcNow,
+            };
+            active.LinkApplication(applicationId, documentId, DateTime.UtcNow);
+            var historical = new BulkScoringItem
+            {
+                RequestId = request.Id,
+                SourceDriveItemId = "historical",
+                Status = BulkItemStatus.Completed,
+                ScoringConfigVersionId = currentConfigId,
+                HandedOffAt = DateTime.UtcNow,
+                Ordinal = 1,
+            };
+            historical.LinkApplication(applicationId, documentId, DateTime.UtcNow);
+            setup.AddRange(request, active, historical);
+            await setup.SaveChangesAsync();
+        }
+
+        await using var context = database.Open();
+        var queue = new SequentialScoringQueueRepository(context);
+        var work = await queue.TryClaimAsync("owner", DateTime.UtcNow, Lease);
+
+        work.Should().NotBeNull();
+        work!.ScoringConfigVersionId.Should().Be(boundConfigId);
+        var result = Finalization(applicationId) with { ScoringConfigVersionId = work.ScoringConfigVersionId };
+        (await queue.FinalizeAsync(applicationId, "wrong-owner", result)).Should().BeFalse();
+        (await context.BulkScoringItems.AsNoTracking().SingleAsync(item => item.Ordinal == 0))
+            .ScoringConfigVersionId.Should().Be(currentConfigId);
+
+        await context.Database.ExecuteSqlRawAsync("""
+            CREATE TRIGGER reject_bound_aggregate BEFORE INSERT ON AggregatedResults
+            BEGIN SELECT RAISE(ABORT, 'simulated result persistence failure'); END;
+            """);
+        await queue.Invoking(repository => repository.FinalizeAsync(applicationId, "owner", result))
+            .Should().ThrowAsync<DbUpdateException>();
+        (await context.BulkScoringItems.AsNoTracking().SingleAsync(item => item.Ordinal == 0))
+            .ScoringConfigVersionId.Should().Be(currentConfigId, "provenance and results must roll back together");
+        (await context.Applications.AsNoTracking().SingleAsync()).Status.Should().Be("Scoring");
+        await context.Database.ExecuteSqlRawAsync("DROP TRIGGER reject_bound_aggregate;");
+
+        (await queue.FinalizeAsync(applicationId, "owner", result)).Should().BeTrue();
+        var items = await context.BulkScoringItems.AsNoTracking().OrderBy(item => item.Ordinal).ToListAsync();
+        items[0].ScoringConfigVersionId.Should().Be(boundConfigId);
+        items[1].ScoringConfigVersionId.Should().Be(currentConfigId);
+        (await new BulkScoringRepository(context, TimeProvider.System)
+            .HasUsedScoringConfigVersionDifferentAsync(requestId, currentConfigId)).Should().BeTrue();
     }
 
     [Fact]
@@ -218,7 +366,6 @@ public sealed class SequentialScoringQueueRepositoryTests
     [InlineData("empty-rubric")]
     [InlineData("invalid-rubric")]
     [InlineData("object-rubric")]
-    [InlineData("missing-config")]
     [InlineData("foreign-config")]
     [InlineData("no-runs")]
     [InlineData("no-prompt")]
@@ -937,6 +1084,20 @@ public sealed class SequentialScoringQueueRepositoryTests
         return root?.FullName ?? throw new DirectoryNotFoundException("Repository root not found.");
     }
 
+    private sealed class QueueLogger : ILogger<SequentialScoringQueueRepository>
+    {
+        public List<Exception> Warnings { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(
+            LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Warning && exception is not null)
+                Warnings.Add(exception);
+        }
+    }
+
     private sealed class AfterApplicationWrite(Func<CancellationToken, Task> action) : DbCommandInterceptor
     {
         public override async ValueTask<int> NonQueryExecutedAsync(
@@ -1090,7 +1251,7 @@ public sealed class SequentialScoringQueueRepositoryTests
             {
                 JobId = job.Id,
                 RubricApprovalStatus = "approved",
-                RubricJson = rubric ?? """[{"name":"Experience","weight":100}]""",
+                RubricJson = rubric ?? """[{"name":"Experience","weight":1}]""",
                 ScoringRunCount = 3,
                 VarianceThreshold = 12,
                 LonglistThreshold = 65
@@ -1108,6 +1269,28 @@ public sealed class SequentialScoringQueueRepositoryTests
                 ApprovedModelId = "o3",
                 ApprovedReasoningLevel = "high"
             };
+            try
+            {
+                var binding = new ScoringPromptRubricBinding(
+                    config.Id,
+                    config.VersionNumber,
+                    config.RubricJson,
+                    config.MustHavesJson,
+                    config.DesiredCriteriaJson);
+                prompt.GenerationMetadataJson = ScoringPromptRubricBinding.BindMetadata(null, config);
+                prompt.PromptText = ScoringPromptRubricBinding.AppendOutputContract(prompt.PromptText, binding);
+                ScoringPromptRubricBinding.ValidatePrompt(
+                    prompt,
+                    ScoringPromptRubricBinding.Require(prompt));
+            }
+            catch (Exception exception) when (exception is InvalidOperationException
+                                               or InvalidDataException
+                                               or ArgumentNullException
+                                               or System.Text.Json.JsonException)
+            {
+                prompt.GenerationMetadataJson = null;
+                prompt.PromptText = "Score {{JOB_SPEC_TEXT}}";
+            }
             var testRun = new PromptTestRun
             {
                 JobId = job.Id,

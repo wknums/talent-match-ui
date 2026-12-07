@@ -42,41 +42,69 @@ public static class PromptEndpoints
 
         group.MapPost("/", async (string jobId, CreatePromptRequest request, HttpContext httpContext, ISender mediator) =>
         {
-            var actor = httpContext.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "unknown";
-            var prompt = await mediator.Send(new CreatePromptCommand(
-                jobId,
-                request.PromptText,
-                request.Source,
-                request.GenerationMetadataJson,
-                actor,
-                request.ModelId,
-                request.ReasoningLevel));
-            return Results.Created($"/api/jobs/{jobId}/prompts/{prompt.Id}", prompt);
+            try
+            {
+                var actor = httpContext.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "unknown";
+                var prompt = await mediator.Send(new CreatePromptCommand(
+                    jobId,
+                    request.PromptText,
+                    request.Source,
+                    request.GenerationMetadataJson,
+                    actor,
+                    request.ModelId,
+                    request.ReasoningLevel));
+                return Results.Created($"/api/jobs/{jobId}/prompts/{prompt.Id}", prompt);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.Conflict(new { error = "approved_rubric_required", message = ex.Message });
+            }
         });
 
         group.MapPost("/{promptId}/edit", async (string jobId, string promptId, EditPromptRequest request, HttpContext httpContext, ISender mediator) =>
         {
-            var actor = httpContext.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "unknown";
-            var prompt = await mediator.Send(new EditPromptCommand(
-                promptId,
-                request.PromptText,
-                actor,
-                request.ModelId,
-                request.ReasoningLevel));
-            return Results.Ok(prompt);
+            try
+            {
+                var actor = httpContext.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "unknown";
+                var prompt = await mediator.Send(new EditPromptCommand(
+                    promptId,
+                    request.PromptText,
+                    actor,
+                    request.ModelId,
+                    request.ReasoningLevel));
+                return Results.Ok(prompt);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.Conflict(new { error = "approved_rubric_required", message = ex.Message });
+            }
         });
 
         group.MapPost("/{promptId}/activate", async (string jobId, string promptId, HttpContext httpContext, ISender mediator) =>
         {
-            var actor = httpContext.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "unknown";
-            var prompt = await mediator.Send(new ActivatePromptCommand(promptId, actor));
-            return Results.Ok(prompt);
+            try
+            {
+                var actor = httpContext.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "unknown";
+                var prompt = await mediator.Send(new ActivatePromptCommand(promptId, actor));
+                return Results.Ok(prompt);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.Conflict(new { error = "prompt_rubric_binding_required", message = ex.Message });
+            }
         });
 
         group.MapPost("/{promptId}/rate", async (string jobId, string promptId, RatePromptRequest request, ISender mediator) =>
         {
-            var prompt = await mediator.Send(new RatePromptCommand(promptId, request.Rating, request.Comments));
-            return Results.Ok(prompt);
+            try
+            {
+                var prompt = await mediator.Send(new RatePromptCommand(promptId, request.Rating, request.Comments));
+                return Results.Ok(prompt);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.Conflict(new { error = "legacy_prompt_view_only", message = ex.Message });
+            }
         });
 
         group.MapPost("/generate", async (
@@ -86,12 +114,19 @@ public static class PromptEndpoints
             ISender mediator) =>
         {
             var actor = httpContext.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "unknown";
-            var prompt = await mediator.Send(new GeneratePromptCommand(
-                jobId,
-                actor,
-                request.ModelId,
-                request.ReasoningLevel));
-            return Results.Created($"/api/jobs/{jobId}/prompts/{prompt.Id}", prompt);
+            try
+            {
+                var prompt = await mediator.Send(new GeneratePromptCommand(
+                    jobId,
+                    actor,
+                    request.ModelId,
+                    request.ReasoningLevel));
+                return Results.Created($"/api/jobs/{jobId}/prompts/{prompt.Id}", prompt);
+            }
+            catch (PromptGenerationRubricException ex)
+            {
+                return Results.Conflict(new { error = "current_rubric_required", message = ex.Message });
+            }
         });
 
         group.MapPost("/{promptId}/approve-production", async (string jobId, string promptId, HttpContext httpContext, ISender mediator) =>
@@ -106,6 +141,10 @@ public static class PromptEndpoints
             {
                 return Results.Conflict(new { error = "scoring_profile_mismatch", message = ex.Message });
             }
+            catch (InvalidOperationException ex)
+            {
+                return Results.Conflict(new { error = "prompt_rubric_binding_required", message = ex.Message });
+            }
         });
 
         group.MapPost("/{promptId}/set-production", async (string jobId, string promptId, HttpContext httpContext, ISender mediator) =>
@@ -119,6 +158,10 @@ public static class PromptEndpoints
             catch (ScoringProfileMismatchException ex)
             {
                 return Results.Conflict(new { error = "scoring_profile_mismatch", message = ex.Message });
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.Conflict(new { error = "prompt_rubric_binding_required", message = ex.Message });
             }
         });
 
@@ -269,7 +312,7 @@ public static class PromptEndpoints
             }
             catch (InvalidOperationException ex)
             {
-                return Results.BadRequest(new { error = ex.Message });
+                return Results.Conflict(new { error = "prompt_rubric_binding_required", message = ex.Message });
             }
         });
 
@@ -284,7 +327,7 @@ public static class PromptEndpoints
             }
             catch (InvalidOperationException ex)
             {
-                return Results.BadRequest(new { error = ex.Message });
+                return Results.Conflict(new { error = "legacy_test_run_view_only", message = ex.Message });
             }
         });
 

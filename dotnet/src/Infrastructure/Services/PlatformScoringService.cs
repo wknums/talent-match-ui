@@ -92,6 +92,22 @@ public class PlatformScoringService : IPlatformScoringService
         if (job is null) return new PlatformSubmitOutcome(PlatformSubmitStatus.PermanentFailure, Error: $"Job {batch.JobId} not found");
         var prompt = await promptRepo.GetByIdAsync(batch.PromptVersionId, ct);
         if (prompt is null) return new PlatformSubmitOutcome(PlatformSubmitStatus.PermanentFailure, Error: $"Prompt {batch.PromptVersionId} not found");
+        ScoringPromptRubricBinding binding;
+        ScoringPromptContract rubricContract;
+        try
+        {
+            var boundConfig = await ScoringPromptRubricBinding.RequireApprovedConfigAsync(prompt, jobRepo, ct);
+            binding = ScoringPromptRubricBinding.Require(prompt);
+            rubricContract = ScoringPromptContract.Read(prompt.PromptText)
+                ?? throw new InvalidOperationException("The selected prompt has no protected scoring contract.");
+            ScoringPromptRubricBinding.ValidatePrompt(prompt, binding);
+            if (!string.Equals(boundConfig.Id, binding.JobConfigVersionId, StringComparison.Ordinal))
+                throw new InvalidOperationException("The production prompt's approved rubric binding is invalid.");
+        }
+        catch (InvalidOperationException ex)
+        {
+            return new PlatformSubmitOutcome(PlatformSubmitStatus.PermanentFailure, Error: ex.Message);
+        }
         var queueProfile = scope.ServiceProvider.GetRequiredService<IScoringProfileProvider>().Current;
         if (!queueProfile.Matches(prompt.ModelId, prompt.ReasoningLevel))
         {
@@ -113,7 +129,8 @@ public class PlatformScoringService : IPlatformScoringService
         }
 
         var jobDescriptionText = job.JobDescription ?? job.Title;
-        var resolvedPrompt = prompt.PromptText.Replace("{{JOB_SPEC_TEXT}}", jobDescriptionText);
+        var resolvedPrompt = rubricContract.ApplyTo(
+            prompt.PromptText.Replace("{{JOB_SPEC_TEXT}}", jobDescriptionText));
 
         var ids2 = DeserializeIds(batch.ApplicationIdsJson);
         var cvs = new List<object>(ids2.Count);
@@ -294,13 +311,17 @@ public class PlatformScoringService : IPlatformScoringService
             if (status != "completed")
                 throw new InvalidDataException($"Platform returned unknown batch status '{status ?? "(null)"}'.");
 
-            var job = await jobRepo.GetByIdAsync(batch.JobId, ct);
-            var config = job?.ConfigVersions.FirstOrDefault(v => v.Id == job.CurrentConfigVersionId)
-                         ?? job?.ConfigVersions.OrderByDescending(v => v.VersionNumber).FirstOrDefault();
-            var variance = config?.VarianceThreshold ?? 15;
-            var longlist = config?.LonglistThreshold ?? 70;
-            var rubric = config?.RubricJson;
             var prompt = await promptRepo.GetByIdAsync(batch.PromptVersionId, ct);
+            if (prompt is null)
+                throw new InvalidOperationException($"Scoring prompt {batch.PromptVersionId} not found during result finalization.");
+            var config = await ScoringPromptRubricBinding.RequireApprovedConfigAsync(prompt, jobRepo, ct);
+            var binding = ScoringPromptRubricBinding.Require(prompt);
+            ScoringPromptRubricBinding.ValidatePrompt(prompt, binding);
+            var rubricContract = ScoringPromptContract.Read(prompt.PromptText)
+                ?? throw new InvalidOperationException("The selected prompt has no protected scoring contract.");
+            var variance = config.VarianceThreshold;
+            var longlist = config.LonglistThreshold;
+            var rubric = binding.RubricJson;
 
             var cvsById = new Dictionary<string, JsonElement>();
             if (root.TryGetProperty("result", out var resultEl) && resultEl.ValueKind == JsonValueKind.Object
@@ -351,11 +372,16 @@ public class PlatformScoringService : IPlatformScoringService
                                 prompt?.ApprovedReasoningLevel ?? prompt?.ReasoningLevel ?? "medium");
                             run.RawResponseText = parsedRunJson;
                             run.RawParsedResponseJson = parsedRunJson;
+                            rubricContract.Validate(run);
                             ScoreApplicationCommandHandler.RemapToRubricStatic(run, rubric);
-                            await appRepo.AddScoringRunAsync(run, ct);
                             runs.Add(run);
                         }
                     }
+                    foreach (var run in runs)
+                    {
+                        await appRepo.AddScoringRunAsync(run, ct);
+                    }
+                    await appRepo.RecordBulkScoringConfigVersionAsync([applicationId], binding.JobConfigVersionId, ct);
                     await finalizer.FinalizeAsync(applicationId, batch.JobId, runs, batch.RunCount, variance, longlist, ct);
 
                     if (!string.IsNullOrWhiteSpace(extractedCandidateName))

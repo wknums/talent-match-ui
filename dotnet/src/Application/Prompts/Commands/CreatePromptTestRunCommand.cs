@@ -73,6 +73,7 @@ public class CreatePromptTestRunCommandHandler : IRequestHandler<CreatePromptTes
             && !string.Equals(prompt.Status, "production-approved", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException(
                 $"Prompt v{prompt.VersionNumber} is {prompt.Status}. Activate or approve it before creating a test run.");
+        _ = await ScoringPromptRubricBinding.RequireApprovedConfigAsync(prompt, _jobRepo, ct);
 
         if (string.IsNullOrWhiteSpace(prompt.ModelId)
             || string.IsNullOrWhiteSpace(prompt.ReasoningLevel))
@@ -217,12 +218,13 @@ public class CreatePromptTestRunCommandHandler : IRequestHandler<CreatePromptTes
                 run.CompletedAt = null;
                 await testRunRepo.UpdateAsync(run);
 
-                // Load job to get run count from config
+                // Use the immutable config version bound to the selected prompt, not the job's mutable current pointer.
                 var job = await jobRepo.GetByIdAsync(jobId);
-                var configVersions = await jobRepo.GetConfigVersionsAsync(jobId);
-                var config = configVersions
-                    .FirstOrDefault(v => v.Id == job?.CurrentConfigVersionId)
-                    ?? configVersions.OrderByDescending(v => v.VersionNumber).FirstOrDefault();
+                var testPromptRepo = scope.ServiceProvider.GetRequiredService<IScoringPromptRepository>();
+                var testPrompt = await testPromptRepo.GetByIdAsync(promptId)
+                    ?? throw new InvalidOperationException("The selected prompt no longer exists.");
+                var config = await ScoringPromptRubricBinding.RequireApprovedConfigAsync(
+                    testPrompt, jobRepo, CancellationToken.None);
                 var runCount = PromptTestRunCount;
                 logger.LogInformation(
                     "Test-run {TestRunId}: scoring {ApplicationCount} application(s) with runCount={RunCount}, parallelism={Parallelism}",
@@ -253,7 +255,7 @@ public class CreatePromptTestRunCommandHandler : IRequestHandler<CreatePromptTes
                         }
 
                         await appMediator.Send(new ScoreApplicationCommand(
-                            appId, jobId, runCount, promptId, job?.JobDescription ?? job?.Title ?? "", config?.RubricJson), token);
+                            appId, jobId, runCount, promptId, job?.JobDescription ?? job?.Title ?? "", config.RubricJson), token);
 
                         // Update application status so approve validation passes
                         app = await appRepo.GetByIdAsync(appId, token);

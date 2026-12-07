@@ -2,6 +2,8 @@ using System.Text.Json;
 using FluentAssertions;
 using Moq;
 using TalentMatch.Application.Common.Interfaces;
+using TalentMatch.Application.Jobs.Commands;
+using TalentMatch.Application.Jobs.Queries;
 using TalentMatch.Application.Prompts.Commands;
 using TalentMatch.Domain.Entities;
 using TalentMatch.Domain.Interfaces;
@@ -76,7 +78,7 @@ public class GeneratePromptCommandTests
     }
 
     [Fact]
-    public async Task Handle_UsesApprovedRubricVersion_WhenNewerDraftExists()
+    public async Task Handle_CurrentDraft_RejectsGenerationInsteadOfUsingOlderApprovedRubric()
     {
         var approvedConfig = new JobConfigVersion
         {
@@ -106,6 +108,7 @@ public class GeneratePromptCommandTests
             Title = "Software Engineer",
             Department = "Engineering",
             Organisation = "TechCo",
+            CurrentConfigVersionId = draftConfig.Id,
             ConfigVersions = new List<JobConfigVersion> { approvedConfig, draftConfig }
         };
 
@@ -118,21 +121,14 @@ public class GeneratePromptCommandTests
 
         var handler = new GeneratePromptCommandHandler(_promptRepoMock.Object, _jobRepoMock.Object, llmService: null);
 
-        await handler.Handle(new GeneratePromptCommand("job-1", "author-1"), CancellationToken.None);
+        var act = () => handler.Handle(new GeneratePromptCommand("job-1", "author-1"), CancellationToken.None);
 
-        savedPrompt.Should().NotBeNull();
-        using var templateDoc = JsonDocument.Parse(ExtractTemplateJson(savedPrompt!.PromptText));
-        var categoryNames = templateDoc.RootElement.GetProperty("category_scores")
-            .EnumerateArray()
-            .Select(x => x.GetProperty("name").GetString())
-            .ToList();
-
-        categoryNames.Should().ContainSingle("Approved Category");
-        categoryNames.Should().NotContain("Draft Category");
+        await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("*Approve*current rubric*");
+        savedPrompt.Should().BeNull();
     }
 
     [Fact]
-    public async Task Handle_FallsBackToLatestRubric_WhenNoApprovedVersionExists()
+    public async Task Handle_WithoutCurrentConfig_RejectsGenerationInsteadOfSearchingHistory()
     {
         var legacyConfigV1 = new JobConfigVersion
         {
@@ -174,17 +170,10 @@ public class GeneratePromptCommandTests
 
         var handler = new GeneratePromptCommandHandler(_promptRepoMock.Object, _jobRepoMock.Object, llmService: null);
 
-        await handler.Handle(new GeneratePromptCommand("job-1", "author-1"), CancellationToken.None);
+        var act = () => handler.Handle(new GeneratePromptCommand("job-1", "author-1"), CancellationToken.None);
 
-        savedPrompt.Should().NotBeNull();
-        using var templateDoc = JsonDocument.Parse(ExtractTemplateJson(savedPrompt!.PromptText));
-        var categoryNames = templateDoc.RootElement.GetProperty("category_scores")
-            .EnumerateArray()
-            .Select(x => x.GetProperty("name").GetString())
-            .ToList();
-
-        categoryNames.Should().ContainSingle("Legacy V2");
-        categoryNames.Should().NotContain("Legacy V1");
+        await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("*current configuration*");
+        savedPrompt.Should().BeNull();
     }
 
     [Theory]
@@ -225,7 +214,7 @@ public class GeneratePromptCommandTests
             RubricJson = """[{"name":"Unapproved category","weight":1,"description":"Unapproved requirement"}]"""
         };
         job.ConfigVersions = [newerDraft, editedConfig, job.ConfigVersions.Single()];
-        job.CurrentConfigVersionId = newerDraft.Id;
+        job.CurrentConfigVersionId = editedConfig.Id;
 
         string? llmContext = null;
         var llm = new Mock<ILlmProxyService>();
@@ -252,7 +241,7 @@ public class GeneratePromptCommandTests
         categories[1].GetProperty("description").GetString().Should().Be("Five years delivering services");
         template.RootElement.GetProperty("must_have_requirements").GetProperty("details").GetProperty("entries")
             .EnumerateArray().Select(entry => entry.GetProperty("criterion").GetString())
-            .Should().BeEquivalentTo("Expert PostgreSQL", "Five years delivering services");
+            .Should().Equal("Expert PostgreSQL");
         template.RootElement.GetProperty("desired_criteria")[0].GetProperty("qualification").GetString()
             .Should().Be("Kubernetes certification");
         result.PromptText.Should().NotContain("Original requirement").And.NotContain("Removed responsibility")
@@ -262,6 +251,177 @@ public class GeneratePromptCommandTests
             llmContext.Should().Contain("Lead incident response").And.Contain("Expert PostgreSQL")
                 .And.NotContain("Original requirement").And.NotContain("Outdated certification");
         }
+    }
+
+    [Theory]
+    [InlineData(false, false, "default", false)]
+    [InlineData(false, true, "default", false)]
+    [InlineData(true, false, "default", false)]
+    [InlineData(true, true, "default", false)]
+    [InlineData(true, false, "system", false)]
+    [InlineData(true, true, "system", false)]
+    [InlineData(true, false, "job", false)]
+    [InlineData(true, true, "job", false)]
+    [InlineData(true, false, "default", true)]
+    [InlineData(true, true, "default", true)]
+    [InlineData(true, false, "system", true)]
+    [InlineData(true, true, "system", true)]
+    [InlineData(true, false, "job", true)]
+    [InlineData(true, true, "job", true)]
+    public async Task Handle_AfterSavingReclassifiedItems_MatchesEditJobAndCalculationContract(
+        bool useLlm, bool reclassifyAll, string instructionScope, bool categoryMove)
+    {
+        var job = BuildJobWithApprovedConfig(
+            """[{"name":"Technical","weight":1,"description":"Original rubric"}]""",
+            """[{"criterion":"SQL"},{"criterion":"Python"}]""", "[]");
+        var versions = job.ConfigVersions.ToList();
+        _jobRepoMock.Setup(repo => repo.GetByIdAsync(job.Id, It.IsAny<CancellationToken>())).ReturnsAsync(job);
+        _jobRepoMock.Setup(repo => repo.GetConfigVersionsAsync(job.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(versions);
+        _jobRepoMock.Setup(repo => repo.AddConfigVersionAsync(It.IsAny<JobConfigVersion>(), It.IsAny<CancellationToken>()))
+            .Callback<JobConfigVersion, CancellationToken>((config, _) => versions.Add(config))
+            .Returns(Task.CompletedTask);
+        job.ConfigVersions = versions;
+        var original = versions.Single();
+        var saved = await new UpdateJobConfigCommandHandler(_jobRepoMock.Object).Handle(
+            new UpdateJobConfigCommand(
+                job.Id,
+                $$"""
+                {
+                  "schemaVersion":"rubric-v2",
+                  "categories":[
+                    {"id":"technical","name":"Technical","weight":0.7,"description":"SQL and Python are mandatory","order":0},
+                    {"id":"desired","name":"Desired Qualifications","weight":0.3,"order":1}
+                  ],
+                  "items":[
+                    {"id":"sql","categoryId":"{{(categoryMove ? "desired" : "technical")}}","text":"SQL","requirementType":"{{(categoryMove ? "must_have" : "desired")}}","order":0,"sourceText":"Mandatory SQL"},
+                    {"id":"python","categoryId":"{{(categoryMove && reclassifyAll ? "desired" : "technical")}}","text":"Python","requirementType":"{{(!categoryMove && reclassifyAll ? "desired" : "must_have")}}","order":1,"sourceText":"Mandatory Python"}
+                  ]
+                }
+                """,
+                original.MustHavesJson, "[]", 3, "median", 70, 85, 15, "manual",
+                null, null, null, original.Id, "approved"), CancellationToken.None);
+        // Historical versions must not win even if their version number is higher.
+        original.VersionNumber = saved.VersionNumber + 1;
+        var visibleConfig = await new GetJobConfigQueryHandler(_jobRepoMock.Object)
+            .Handle(new GetJobConfigQuery(job.Id), CancellationToken.None);
+        visibleConfig!.Id.Should().Be(saved.Id);
+
+        string? systemInstruction = null;
+        string? llmContext = null;
+        var llm = new Mock<ILlmProxyService>();
+        llm.Setup(service => service.SendPromptAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<ScoringProfile>(), It.IsAny<CancellationToken>()))
+            .Callback<string, string, ScoringProfile, CancellationToken>((system, context, _, _) =>
+            {
+                systemInstruction = system;
+                llmContext = context;
+            })
+            .ReturnsAsync("Evaluate the candidate using the supplied rubric.");
+        var instructions = new Mock<IPromptGenerationInstructionRepository>();
+        if (instructionScope is "system" or "job")
+        {
+            instructions.Setup(repo => repo.GetActiveAsync(null, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new PromptGenerationInstruction
+                {
+                    Id = "system-instruction-v2", VersionNumber = 2, Status = "active",
+                    InstructionText = "Updated system instruction. Example calculation: SQL and Python are mandatory."
+                });
+        }
+        if (instructionScope == "job")
+        {
+            instructions.Setup(repo => repo.GetActiveAsync(job.Id, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new PromptGenerationInstruction
+                {
+                    Id = "job-instruction-v3", JobId = job.Id, VersionNumber = 3, Status = "active",
+                    InstructionText = "Custom job instruction. Example calculation: SQL and Python are mandatory."
+                });
+        }
+        var existingPrompt = new ScoringPrompt { PromptText = "Historical scoring instructions", Status = "production-approved" };
+        _promptRepoMock.Setup(repo => repo.GetByJobIdAsync(job.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([existingPrompt]);
+        var handler = new GeneratePromptCommandHandler(
+            _promptRepoMock.Object, _jobRepoMock.Object, useLlm ? llm.Object : null, instructions.Object);
+
+        var result = await handler.Handle(new GeneratePromptCommand(job.Id, "author"), CancellationToken.None);
+
+        using var template = JsonDocument.Parse(ExtractTemplateJson(result.PromptText));
+        var entries = template.RootElement.GetProperty("must_have_requirements").GetProperty("details").GetProperty("entries");
+        entries.EnumerateArray().Select(entry => entry.GetProperty("criterion").GetString())
+            .Should().Equal(reclassifyAll ? [] : new[] { "Python" });
+        template.RootElement.GetProperty("desired_criteria").EnumerateArray()
+            .Select(entry => entry.GetProperty("qualification").GetString())
+            .Should().Equal(reclassifyAll ? new[] { "SQL", "Python" } : new[] { "SQL" });
+        result.PromptText.Should().Contain("Desired qualifications must never be treated as must-have eligibility gates")
+            .And.Contain("Calculation and eligibility rules must use only the current rubric");
+        result.PromptText.Should().NotContain("Mandatory SQL").And.NotContain("Mandatory Python")
+            .And.NotContain("SQL and Python are mandatory");
+        using var metadata = JsonDocument.Parse(result.GenerationMetadataJson!);
+        metadata.RootElement.GetProperty("JobConfigVersionId").GetString().Should().Be(visibleConfig.Id);
+        existingPrompt.PromptText.Should().Be("Historical scoring instructions");
+        existingPrompt.Status.Should().Be("production-approved");
+        result.Status.Should().Be("draft");
+        if (useLlm)
+        {
+            systemInstruction.Should().Contain("Calculation and eligibility rules must use only the current rubric");
+            switch (instructionScope)
+            {
+                case "default":
+                    systemInstruction.Should().StartWith(GeneratePromptCommandHandler.DefaultGenerationInstruction);
+                    result.GenerationInstructionVersionId.Should().BeNull();
+                    break;
+                case "system":
+                    systemInstruction.Should().StartWith("Updated system instruction.");
+                    result.GenerationInstructionVersionId.Should().Be("system-instruction-v2");
+                    break;
+                case "job":
+                    systemInstruction.Should().StartWith("Custom job instruction.").And.NotContain("Updated system instruction.");
+                    result.GenerationInstructionVersionId.Should().Be("job-instruction-v3");
+                    instructions.Verify(repo => repo.GetActiveAsync(null, It.IsAny<CancellationToken>()), Times.Never);
+                    break;
+            }
+            using var context = JsonDocument.Parse(llmContext!);
+            context.RootElement.GetProperty("jobConfigVersionId").GetString().Should().Be(visibleConfig.Id);
+            context.RootElement.GetProperty("mustHaves").GetArrayLength().Should().Be(reclassifyAll ? 0 : 1);
+            context.RootElement.GetProperty("desiredCriteria").GetArrayLength().Should().Be(reclassifyAll ? 2 : 1);
+        }
+    }
+
+    [Fact]
+    public async Task Handle_ExplicitMustHaveCategory_DoesNotPromoteExperienceOrRoleItemsToEligibilityGates()
+    {
+        var job = BuildJobWithApprovedConfig(
+            """
+            {
+              "schemaVersion":"rubric-v2",
+              "categories":[
+                {"id":"must","name":"Must-Have Requirements","weight":0.6,"order":0},
+                {"id":"desired","name":"Recommended/Desired Qualifications","weight":0.2,"order":1},
+                {"id":"experience","name":"Experience Depth & Relevance","weight":0.1,"order":2},
+                {"id":"role","name":"Key Performance Areas and Role Context","weight":0.1,"order":3}
+              ],
+              "items":[
+                {"id":"literacy","categoryId":"must","text":"Basic literacy","requirementType":"must_have","order":0},
+                {"id":"weather","categoryId":"desired","text":"Outdoor availability","requirementType":"desired","order":0},
+                {"id":"experience","categoryId":"experience","text":"Equipment experience","requirementType":"experience","order":0},
+                {"id":"emergency","categoryId":"role","text":"Emergency availability","requirementType":"must_have","order":0}
+              ]
+            }
+            """,
+            """["Basic literacy","Equipment experience","Emergency availability"]""", "[]");
+        _jobRepoMock.Setup(repo => repo.GetByIdAsync(job.Id, It.IsAny<CancellationToken>())).ReturnsAsync(job);
+        _promptRepoMock.Setup(repo => repo.GetByJobIdAsync(job.Id, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        var result = await new GeneratePromptCommandHandler(_promptRepoMock.Object, _jobRepoMock.Object)
+            .Handle(new GeneratePromptCommand(job.Id, "author"), CancellationToken.None);
+
+        using var template = JsonDocument.Parse(ExtractTemplateJson(result.PromptText));
+        template.RootElement.GetProperty("must_have_requirements").GetProperty("details").GetProperty("entries")
+            .EnumerateArray().Select(entry => entry.GetProperty("criterion").GetString())
+            .Should().Equal("Basic literacy");
+        result.PromptText.Should().Contain("There are exactly 1 must-have eligibility gates");
+        template.RootElement.GetProperty("category_scores").EnumerateArray()
+            .Select(category => category.GetProperty("description").GetString())
+            .Should().Contain("Equipment experience").And.Contain("Emergency availability");
     }
 
     [Fact]
@@ -410,10 +570,12 @@ public class GeneratePromptCommandTests
             Title = "Software Engineer",
             Department = "Engineering",
             Organisation = "TechCo",
+            CurrentConfigVersionId = "current-config",
             ConfigVersions = new List<JobConfigVersion>
             {
                 new()
                 {
+                    Id = "current-config",
                     VersionNumber = 1,
                     RubricApprovalStatus = "approved",
                     RubricJson = rubricJson,

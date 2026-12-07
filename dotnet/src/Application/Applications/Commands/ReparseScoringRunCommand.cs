@@ -1,6 +1,7 @@
 using System.Text.Json;
 using MediatR;
 using TalentMatch.Application.Scoring.Commands;
+using TalentMatch.Application.Prompts.Services;
 using TalentMatch.Domain.Entities;
 using TalentMatch.Domain.Interfaces;
 
@@ -25,14 +26,14 @@ public record ReparseScoringRunResult(
 public class ReparseScoringRunCommandHandler : IRequestHandler<ReparseScoringRunCommand, ReparseScoringRunResult>
 {
     private readonly IApplicationRepository _applicationRepo;
-    private readonly IJobRepository _jobRepo;
+    private readonly IScoringPromptRepository _promptRepo;
 
     public ReparseScoringRunCommandHandler(
         IApplicationRepository applicationRepo,
-        IJobRepository jobRepo)
+        IScoringPromptRepository promptRepo)
     {
         _applicationRepo = applicationRepo;
-        _jobRepo = jobRepo;
+        _promptRepo = promptRepo;
     }
 
     public async Task<ReparseScoringRunResult> Handle(ReparseScoringRunCommand request, CancellationToken ct)
@@ -45,6 +46,14 @@ public class ReparseScoringRunCommandHandler : IRequestHandler<ReparseScoringRun
 
         if (!string.Equals(existingRun.ApplicationId, request.ApplicationId, StringComparison.Ordinal))
             throw new InvalidOperationException("Scoring run does not belong to the specified application");
+
+        var prompt = await _promptRepo.GetByIdAsync(existingRun.PromptVersion, ct);
+        if (prompt is null || ScoringPromptRubricBinding.Read(prompt) is not { } binding)
+            throw new InvalidOperationException(
+                "This scoring result is tied to a legacy prompt and is view-only. Generate a new prompt version to score again.");
+        ScoringPromptRubricBinding.ValidatePrompt(prompt, binding);
+        var rubricContract = ScoringPromptContract.Read(prompt.PromptText)
+            ?? throw new InvalidOperationException("The selected prompt has no protected scoring contract.");
 
         var source = "request";
         var sourceJson = request.RawJson;
@@ -94,22 +103,17 @@ public class ReparseScoringRunCommandHandler : IRequestHandler<ReparseScoringRun
                 existingRun.PromptVersion,
                 existingRun.RunIndex);
 
-            var job = await _jobRepo.GetByIdAsync(application.JobId, ct);
-            if (job != null)
-            {
-                var configVersions = await _jobRepo.GetConfigVersionsAsync(application.JobId, ct);
-                var config = configVersions.FirstOrDefault(v => v.Id == job.CurrentConfigVersionId)
-                             ?? configVersions.OrderByDescending(v => v.VersionNumber).FirstOrDefault();
-                ScoreApplicationCommandHandler.RemapToRubricStatic(parsed.Run, config?.RubricJson);
-            }
-
             if (string.Equals(source, "stored_must_have_json", StringComparison.Ordinal))
             {
+                parsed.Run.CategoryScoresJson = existingRun.CategoryScoresJson;
+                rubricContract.Validate(parsed.Run);
                 // Gate-only fallback intentionally refreshes eligibility JSON only.
                 existingRun.MustHaveEvaluationJson = parsed.Run.MustHaveEvaluationJson;
             }
             else
             {
+                rubricContract.Validate(parsed.Run);
+                ScoreApplicationCommandHandler.RemapToRubricStatic(parsed.Run, binding.RubricJson);
                 existingRun.TotalScore = parsed.Run.TotalScore;
                 existingRun.CategoryScoresJson = parsed.Run.CategoryScoresJson;
                 existingRun.MustHaveEvaluationJson = parsed.Run.MustHaveEvaluationJson;

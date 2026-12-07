@@ -405,8 +405,15 @@ public static class JobsEndpoints
 
         group.MapPost("/{jobId}/reaggregate", async (string jobId, ISender mediator) =>
         {
-            var result = await mediator.Send(new TalentMatch.Application.Jobs.Commands.ReAggregateJobCommand(jobId));
-            return Results.Ok(new { updated = result.Updated, total = result.Total });
+            try
+            {
+                var result = await mediator.Send(new TalentMatch.Application.Jobs.Commands.ReAggregateJobCommand(jobId));
+                return Results.Ok(new { updated = result.Updated, total = result.Total });
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.Conflict(new { error = "scoring_result_view_only", message = ex.Message });
+            }
         });
 
         // Platform-mode cancellation: best-effort flips CancelRequested on all

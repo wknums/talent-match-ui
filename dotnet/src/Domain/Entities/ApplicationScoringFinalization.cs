@@ -4,4 +4,5 @@ public sealed record ApplicationScoringFinalization(
     IReadOnlyList<ScoringRun> Runs,
     AggregatedResult Aggregate,
     string Status,
-    string? CandidateName = null);
+    string? CandidateName = null,
+    string? ScoringConfigVersionId = null);

@@ -14,15 +14,18 @@ public record SetProductionPromptCommand(
 public class SetProductionPromptCommandHandler : IRequestHandler<SetProductionPromptCommand, ScoringPrompt>
 {
     private readonly IScoringPromptRepository _promptRepo;
+    private readonly IJobRepository _jobRepo;
     private readonly IProcessingEventRepository _eventRepo;
     private readonly IPromptProfileGuard? _profileGuard;
 
     public SetProductionPromptCommandHandler(
         IScoringPromptRepository promptRepo,
         IProcessingEventRepository eventRepo,
+        IJobRepository jobRepo,
         IPromptProfileGuard? profileGuard = null)
     {
         _promptRepo = promptRepo;
+        _jobRepo = jobRepo;
         _eventRepo = eventRepo;
         _profileGuard = profileGuard;
     }
@@ -31,6 +34,7 @@ public class SetProductionPromptCommandHandler : IRequestHandler<SetProductionPr
     {
         var prompt = await _promptRepo.GetByIdAsync(request.PromptId, ct)
             ?? throw new InvalidOperationException("Prompt not found");
+        await ScoringPromptRubricBinding.RequireApprovedConfigAsync(prompt, _jobRepo, ct);
 
         // Only allow re-promoting prompts that were previously production-approved (now inactive)
         if (prompt.Status != "inactive" && prompt.Status != "production-approved")

@@ -18,17 +18,23 @@ public class ApprovePromptTestRunCommandHandler : IRequestHandler<ApprovePromptT
     private readonly IPromptTestRunRepository _testRunRepo;
     private readonly IApplicationRepository _applicationRepo;
     private readonly IProcessingEventRepository _eventRepo;
+    private readonly IScoringPromptRepository _promptRepo;
+    private readonly IJobRepository _jobRepo;
     private readonly IScoringProfileProvider? _profileProvider;
 
     public ApprovePromptTestRunCommandHandler(
         IPromptTestRunRepository testRunRepo,
         IApplicationRepository applicationRepo,
         IProcessingEventRepository eventRepo,
+        IScoringPromptRepository promptRepo,
+        IJobRepository jobRepo,
         IScoringProfileProvider? profileProvider = null)
     {
         _testRunRepo = testRunRepo;
         _applicationRepo = applicationRepo;
         _eventRepo = eventRepo;
+        _promptRepo = promptRepo;
+        _jobRepo = jobRepo;
         _profileProvider = profileProvider;
     }
 
@@ -36,6 +42,9 @@ public class ApprovePromptTestRunCommandHandler : IRequestHandler<ApprovePromptT
     {
         var testRun = await _testRunRepo.GetByIdAsync(request.TestRunId, ct)
             ?? throw new InvalidOperationException("Test run not found");
+        var prompt = await _promptRepo.GetByIdAsync(testRun.PromptId, ct)
+            ?? throw new InvalidOperationException("The test run's prompt is unavailable.");
+        await ScoringPromptRubricBinding.RequireApprovedConfigAsync(prompt, _jobRepo, ct);
         var profile = new ScoringProfile(testRun.ModelId, testRun.ReasoningLevel);
         if (string.IsNullOrWhiteSpace(profile.ModelId)
             || string.IsNullOrWhiteSpace(profile.ReasoningLevel))

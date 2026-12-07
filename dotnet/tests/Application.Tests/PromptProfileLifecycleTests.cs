@@ -15,12 +15,9 @@ public sealed class PromptProfileLifecycleTests
     [Fact]
     public async Task Comment_update_preserves_existing_rating()
     {
-        var prompt = new ScoringPrompt
-        {
-            Id = "prompt-1",
-            Rating = 4,
-            Comments = "Old comment",
-        };
+        var prompt = BoundPrompt("prompt-1");
+        prompt.Rating = 4;
+        prompt.Comments = "Old comment";
         var repository = new Mock<IScoringPromptRepository>();
         repository.Setup(item => item.GetByIdAsync("prompt-1", It.IsAny<CancellationToken>()))
             .ReturnsAsync(prompt);
@@ -66,6 +63,97 @@ public sealed class PromptProfileLifecycleTests
     }
 
     [Fact]
+    public async Task Create_test_run_rejects_legacy_prompt_before_scoring()
+    {
+        var prompt = new ScoringPrompt
+        {
+            Id = "legacy-prompt",
+            JobId = "job-1",
+            VersionNumber = 3,
+            Status = "active",
+        };
+        var prompts = new Mock<IScoringPromptRepository>();
+        prompts.Setup(item => item.GetByIdAsync(prompt.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(prompt);
+        var handler = new CreatePromptTestRunCommandHandler(
+            null!,
+            prompts.Object,
+            null!,
+            Mock.Of<IJobRepository>(),
+            null!,
+            null!,
+            null!);
+
+        var action = () => handler.Handle(
+            new CreatePromptTestRunCommand("job-1", prompt.Id, []),
+            CancellationToken.None);
+
+        await action.Should().ThrowAsync<InvalidOperationException>()
+            .WithMessage("*legacy prompt without a verified rubric binding*");
+        prompts.Verify(item => item.UpdateAsync(It.IsAny<ScoringPrompt>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Activate_rejects_legacy_prompt_without_changing_prompt_status()
+    {
+        var prompt = new ScoringPrompt
+        {
+            Id = "legacy-prompt",
+            JobId = "job-1",
+            VersionNumber = 3,
+            Status = "inactive",
+        };
+        var prompts = new Mock<IScoringPromptRepository>();
+        prompts.Setup(item => item.GetByIdAsync(prompt.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(prompt);
+        var handler = new ActivatePromptCommandHandler(
+            prompts.Object,
+            Mock.Of<IProcessingEventRepository>(),
+            Mock.Of<IJobRepository>());
+
+        var action = () => handler.Handle(
+            new ActivatePromptCommand(prompt.Id, "reviewer"),
+            CancellationToken.None);
+
+        await action.Should().ThrowAsync<InvalidOperationException>()
+            .WithMessage("*legacy prompt without a verified rubric binding*");
+        prompt.Status.Should().Be("inactive");
+        prompts.Verify(item => item.UpdateAsync(It.IsAny<ScoringPrompt>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Production_approval_rejects_legacy_prompt_before_approving()
+    {
+        var prompt = new ScoringPrompt
+        {
+            Id = "legacy-prompt",
+            JobId = "job-1",
+            VersionNumber = 3,
+            Status = "active",
+            ModelId = CurrentProfile.ModelId,
+            ReasoningLevel = CurrentProfile.ReasoningLevel,
+        };
+        var prompts = new Mock<IScoringPromptRepository>();
+        prompts.Setup(item => item.GetByIdAsync(prompt.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(prompt);
+        var handler = new ApprovePromptForProductionCommandHandler(
+            prompts.Object,
+            Mock.Of<IPromptTestRunRepository>(),
+            Mock.Of<IProcessingEventRepository>(),
+            Mock.Of<IJobRepository>(),
+            ProfileProvider(CurrentProfile).Object);
+
+        var action = () => handler.Handle(
+            new ApprovePromptForProductionCommand(prompt.Id, "reviewer"),
+            CancellationToken.None);
+
+        await action.Should().ThrowAsync<InvalidOperationException>()
+            .WithMessage("*legacy prompt without a verified rubric binding*");
+        prompt.Status.Should().Be("active");
+        prompts.Verify(item => item.UpdateAsync(It.IsAny<ScoringPrompt>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
     public async Task Edit_creates_new_version_without_mutating_source()
     {
         var source = new ScoringPrompt
@@ -89,8 +177,11 @@ public sealed class PromptProfileLifecycleTests
             .Callback<ScoringPrompt, CancellationToken>((prompt, _) => added = prompt)
             .Returns(Task.CompletedTask);
         var profiles = ProfileProvider(CurrentProfile);
+        var jobs = new Mock<IJobRepository>();
+        jobs.Setup(item => item.GetByIdAsync("job-1", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(JobWithApprovedRubric());
 
-        var result = await new EditPromptCommandHandler(repository.Object, profiles.Object)
+        var result = await new EditPromptCommandHandler(repository.Object, jobs.Object, profiles.Object)
             .Handle(new EditPromptCommand("prompt-1", "edited", "reviewer"), CancellationToken.None);
 
         source.PromptText.Should().Be("original");
@@ -98,7 +189,8 @@ public sealed class PromptProfileLifecycleTests
         result.Should().BeSameAs(added);
         result.VersionNumber.Should().Be(3);
         result.Status.Should().Be("draft");
-        result.PromptText.Should().Be("edited");
+        result.PromptText.Should().StartWith("edited");
+        result.GenerationMetadataJson.Should().Contain("\"rubricBinding\"");
         result.ModelId.Should().Be(CurrentProfile.ModelId);
         result.ReasoningLevel.Should().Be(CurrentProfile.ReasoningLevel);
         repository.Verify(item => item.UpdateAsync(
@@ -131,7 +223,7 @@ public sealed class PromptProfileLifecycleTests
             });
         var llm = new Mock<ILlmProxyService>();
         llm.Setup(item => item.SendPromptAsync(
-                "job-specific instruction",
+                It.Is<string>(text => text.StartsWith("job-specific instruction", StringComparison.Ordinal)),
                 It.IsAny<string>(),
                 CurrentProfile,
                 It.IsAny<CancellationToken>()))
@@ -195,7 +287,8 @@ public sealed class PromptProfileLifecycleTests
             });
         var llm = new Mock<ILlmProxyService>();
         llm.Setup(item => item.SendPromptAsync(
-                "system instruction", It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                It.Is<string>(text => text.StartsWith("system instruction", StringComparison.Ordinal)),
+                It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync("generated");
 
         await new GeneratePromptCommandHandler(
@@ -255,6 +348,10 @@ public sealed class PromptProfileLifecycleTests
             ModelId = CurrentProfile.ModelId,
             ReasoningLevel = CurrentProfile.ReasoningLevel,
         };
+        prompt.GenerationMetadataJson = BoundPrompt("prompt-1").GenerationMetadataJson;
+        prompt.PromptText = ScoringPromptRubricBinding.AppendOutputContract(
+            "score this candidate",
+            ScoringPromptRubricBinding.Require(prompt));
         var prompts = new Mock<IScoringPromptRepository>();
         prompts.Setup(item => item.GetByIdAsync("prompt-1", It.IsAny<CancellationToken>()))
             .ReturnsAsync(prompt);
@@ -276,9 +373,10 @@ public sealed class PromptProfileLifecycleTests
                 }
             ]);
         var events = new Mock<IProcessingEventRepository>();
+        var jobs = JobRepository();
 
         await new ApprovePromptForProductionCommandHandler(
-                prompts.Object, tests.Object, events.Object, ProfileProvider(CurrentProfile).Object)
+                prompts.Object, tests.Object, events.Object, jobs.Object, ProfileProvider(CurrentProfile).Object)
             .Handle(new ApprovePromptForProductionCommand("prompt-1", "reviewer"), CancellationToken.None);
 
         prompt.Status.Should().Be("production-approved");
@@ -296,7 +394,13 @@ public sealed class PromptProfileLifecycleTests
             PromptId = "prompt-1",
             ModelId = "model-old",
             ReasoningLevel = "high",
+            ApplicationIdsJson = "[]",
         };
+        var prompt = BoundPrompt("prompt-1");
+        var prompts = new Mock<IScoringPromptRepository>();
+        prompts.Setup(item => item.GetByIdAsync(prompt.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(prompt);
+        var jobs = JobRepository();
         var tests = new Mock<IPromptTestRunRepository>();
         tests.Setup(item => item.GetByIdAsync("test-old", It.IsAny<CancellationToken>()))
             .ReturnsAsync(testRun);
@@ -304,6 +408,8 @@ public sealed class PromptProfileLifecycleTests
             tests.Object,
             Mock.Of<IApplicationRepository>(),
             Mock.Of<IProcessingEventRepository>(),
+            prompts.Object,
+            jobs.Object,
             ProfileProvider(CurrentProfile).Object);
 
         var result = await handler.Handle(
@@ -326,6 +432,10 @@ public sealed class PromptProfileLifecycleTests
             ModelId = "model-old",
             ReasoningLevel = CurrentProfile.ReasoningLevel,
         };
+        prompt.GenerationMetadataJson = BoundPrompt(prompt.Id).GenerationMetadataJson;
+        prompt.PromptText = ScoringPromptRubricBinding.AppendOutputContract(
+            "score this candidate",
+            ScoringPromptRubricBinding.Require(prompt));
         var prompts = new Mock<IScoringPromptRepository>();
         prompts.Setup(item => item.GetByIdAsync(prompt.Id, It.IsAny<CancellationToken>()))
             .ReturnsAsync(prompt);
@@ -338,6 +448,7 @@ public sealed class PromptProfileLifecycleTests
             prompts.Object,
             testRuns.Object,
             Mock.Of<IProcessingEventRepository>(),
+            JobRepository().Object,
             ProfileProvider(CurrentProfile).Object);
 
         var action = () => handler.Handle(
@@ -363,10 +474,13 @@ public sealed class PromptProfileLifecycleTests
             Title = "Engineer",
             Department = "Engineering",
             Organisation = "Example",
+            CurrentConfigVersionId = "current-config",
             ConfigVersions =
             [
                 new JobConfigVersion
                 {
+                    Id = "current-config",
+                    JobId = "job-1",
                     VersionNumber = 1,
                     RubricApprovalStatus = "approved",
                     RubricJson = """[{"name":"Skills","weight":1,"description":"Match"}]""",
@@ -375,4 +489,30 @@ public sealed class PromptProfileLifecycleTests
                 }
             ],
         };
+
+    private static Mock<IJobRepository> JobRepository()
+    {
+        var jobs = new Mock<IJobRepository>();
+        var job = JobWithApprovedRubric();
+        jobs.Setup(item => item.GetConfigVersionsAsync("job-1", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(job.ConfigVersions.ToList());
+        return jobs;
+    }
+
+    private static ScoringPrompt BoundPrompt(string promptId)
+    {
+        var config = JobWithApprovedRubric().ConfigVersions.Single();
+        var binding = new ScoringPromptRubricBinding(
+            config.Id, config.VersionNumber, config.RubricJson, config.MustHavesJson, config.DesiredCriteriaJson);
+        return new ScoringPrompt
+        {
+            Id = promptId,
+            JobId = config.JobId,
+            VersionNumber = 1,
+            PromptText = ScoringPromptRubricBinding.AppendOutputContract("prompt", binding),
+            GenerationMetadataJson = ScoringPromptRubricBinding.BindMetadata(null, config),
+            ModelId = CurrentProfile.ModelId,
+            ReasoningLevel = CurrentProfile.ReasoningLevel,
+        };
+    }
 }

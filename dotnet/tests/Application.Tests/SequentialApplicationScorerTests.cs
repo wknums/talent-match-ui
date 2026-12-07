@@ -76,6 +76,56 @@ public sealed class SequentialApplicationScorerTests
     }
 
     [Fact]
+    public async Task ScoreAsync_PassesTheClaimedRubricVersionToScoringAndFinalization()
+    {
+        var mediator = new Mock<ISender>(MockBehavior.Strict);
+        var queue = new Mock<ISequentialScoringQueueRepository>(MockBehavior.Strict);
+        var finalizer = new Mock<IApplicationScoringFinalizer>(MockBehavior.Strict);
+        var work = new SequentialScoringWork(
+            "app", "job", "owner", "prompt", 1, "Job", "[]", 15, 70, "config-1");
+        IReadOnlyList<ScoringRun> runs = [new ScoringRun { ApplicationId = "app", TotalScore = 82 }];
+        var prepared = new ApplicationScoringFinalization(
+            runs, new AggregatedResult { ApplicationId = "app" }, "Completed");
+        mediator.Setup(sender => sender.Send(
+                It.Is<ScoreApplicationCommand>(command => command.ScoringConfigVersionId == "config-1"),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ScoreApplicationResult(runs, null, ScoringConfigVersionId: "config-1"));
+        finalizer.Setup(service => service.Prepare("app", runs, 1, 15, 70, null)).Returns(prepared);
+        queue.Setup(repo => repo.FinalizeAsync(
+                "app", "owner",
+                It.Is<ApplicationScoringFinalization>(result => result.ScoringConfigVersionId == "config-1"),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+
+        await new SequentialApplicationScorer(mediator.Object, queue.Object, finalizer.Object)
+            .ScoreAsync(work, CancellationToken.None);
+
+        queue.VerifyAll();
+    }
+
+    [Theory]
+    [InlineData("different-config")]
+    [InlineData(null)]
+    public async Task ScoreAsync_RejectsResultsThatDoNotMatchTheClaimedRubric(string? resultConfig)
+    {
+        var mediator = new Mock<ISender>(MockBehavior.Strict);
+        var queue = new Mock<ISequentialScoringQueueRepository>(MockBehavior.Strict);
+        var finalizer = new Mock<IApplicationScoringFinalizer>(MockBehavior.Strict);
+        var work = new SequentialScoringWork(
+            "app", "job", "owner", "prompt", 1, "Job", "[]", 15, 70, "config-1");
+        mediator.Setup(sender => sender.Send(
+                It.IsAny<ScoreApplicationCommand>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ScoreApplicationResult([], null, ScoringConfigVersionId: resultConfig));
+
+        var score = () => new SequentialApplicationScorer(mediator.Object, queue.Object, finalizer.Object)
+            .ScoreAsync(work, CancellationToken.None);
+
+        await score.Should().ThrowAsync<InvalidOperationException>().WithMessage("*claimed scoring configuration*");
+        finalizer.VerifyNoOtherCalls();
+        queue.VerifyNoOtherCalls();
+    }
+
+    [Fact]
     public async Task ScoreAsync_DoesNotPersistResultsAfterOwnershipIsLost()
     {
         var mediator = new Mock<ISender>();

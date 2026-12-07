@@ -1,6 +1,8 @@
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Storage;
 using TalentMatch.Domain.Entities;
 using TalentMatch.Domain.Entities.BulkScoringRequests;
 using TalentMatch.Domain.Interfaces;
@@ -179,6 +181,31 @@ public sealed class BulkScoringRepositoryTests
         (await f.Repo.TryClaimFingerprintAsync(ids[1], "hash-1")).Should().BeFalse();
         (await f.Repo.TryClaimFingerprintAsync(ids[1], "hash-2")).Should().BeTrue();
         draft.Id.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task Reconciling_a_stale_item_preserves_a_racing_scoring_configuration_update()
+    {
+        var lateUpdate = new LateScoringConfigurationUpdate();
+        await using var f = await Fixture.CreateAsync(configure: options => options.AddInterceptors(lateUpdate));
+        await f.ActiveAsync("a", 1, owningStack: "B");
+        await f.Db.BulkScoringItems.ExecuteUpdateAsync(setters => setters
+            .SetProperty(item => item.Status, BulkItemStatus.Scoring)
+            .SetProperty(item => item.HandedOffAt, Now)
+            .SetProperty(item => item.ScoringConfigVersionId, "initial"));
+        var tracked = await f.Db.BulkScoringItems.SingleAsync();
+        var stale = await f.Db.BulkScoringItems.AsNoTracking().SingleAsync();
+        await f.Db.BulkScoringItems.ExecuteUpdateAsync(setters =>
+            setters.SetProperty(item => item.ScoringConfigVersionId, "previous"));
+        stale.TransitionTo(BulkItemStatus.Completed, Now.AddMinutes(1));
+        lateUpdate.ItemId = tracked.Id;
+
+        await f.Repo.SaveItemAsync(stale);
+
+        lateUpdate.Applied.Should().BeTrue();
+        var saved = await f.Db.BulkScoringItems.AsNoTracking().SingleAsync();
+        saved.Status.Should().Be(BulkItemStatus.Completed);
+        saved.ScoringConfigVersionId.Should().Be("prompt-bound");
     }
 
     [Fact]
@@ -512,6 +539,34 @@ public sealed class BulkScoringRepositoryTests
     internal sealed class FixedClock(DateTime utcNow) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => new(utcNow, TimeSpan.Zero);
+    }
+
+    private sealed class LateScoringConfigurationUpdate : SaveChangesInterceptor
+    {
+        public string? ItemId { get; set; }
+        public bool Applied { get; private set; }
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (ItemId is null)
+                return result;
+
+            var context = eventData.Context!;
+            await using var command = context.Database.GetDbConnection().CreateCommand();
+            command.Transaction = context.Database.CurrentTransaction!.GetDbTransaction();
+            command.CommandText = """
+                UPDATE "BulkScoringItems" SET "ScoringConfigVersionId" = 'prompt-bound' WHERE "Id" = @id
+                """;
+            var id = command.CreateParameter();
+            id.ParameterName = "@id";
+            id.Value = ItemId;
+            command.Parameters.Add(id);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+            ItemId = null;
+            Applied = true;
+            return result;
+        }
     }
 
     internal sealed class Fixture : IAsyncDisposable

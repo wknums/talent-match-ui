@@ -3,8 +3,10 @@ using MediatR;
 using TalentMatch.Application.Common.Interfaces;
 using TalentMatch.Application.Rubrics.Models;
 using TalentMatch.Application.Rubrics.Services;
+using TalentMatch.Application.Prompts.Services;
 using TalentMatch.Domain.Entities;
 using TalentMatch.Domain.Interfaces;
+using TalentMatch.Domain.Rubrics;
 
 namespace TalentMatch.Application.Prompts.Commands;
 
@@ -23,6 +25,17 @@ public class GeneratePromptCommandHandler : IRequestHandler<GeneratePromptComman
     private readonly IPromptGenerationInstructionRepository? _instructionRepo;
     private readonly IScoringProfileProvider? _profileProvider;
     private readonly IReasoningModelCatalog? _reasoningModels;
+
+    private const string CurrentRubricInstruction = """
+        Calculation and eligibility rules must use only the current rubric supplied in this request.
+        Its mustHaves and desiredCriteria lists are exhaustive and authoritative, including when empty.
+        Use only mustHaves as pass/fail eligibility gates; do not infer gates from category names, descriptions, or examples.
+        Desired qualifications must never be treated as must-have eligibility gates.
+        Update every calculation, count, denominator, and eligibility rule to match these current lists.
+        If mustHaves is empty, the must-have gate passes with no missing criteria.
+        Do not restore removed requirements or original requirement types from extraction text or instruction examples.
+        These rules override conflicting job-specific or system generation instructions and examples above.
+        """;
 
     // Identical to Stack A system prompt in server/routes/prompts.ts
     public const string DefaultGenerationInstruction = """
@@ -64,32 +77,29 @@ public class GeneratePromptCommandHandler : IRequestHandler<GeneratePromptComman
         var job = await _jobRepo.GetByIdAsync(request.JobId, ct)
             ?? throw new InvalidOperationException("Job not found");
 
-        // Prefer the latest approved rubric config. For backward compatibility with
-        // older jobs that predate approval status, fall back to the latest config
-        // that still contains rubric categories.
-        var approvedConfig = job.ConfigVersions
-            .Where(v => string.Equals(v.RubricApprovalStatus, "approved", StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(v => v.VersionNumber)
-            .FirstOrDefault();
-
-        var config = approvedConfig ?? job.ConfigVersions
-            .Where(v => ContainsRubricCategories(v.RubricJson))
-            .OrderByDescending(v => v.VersionNumber)
-            .FirstOrDefault();
-
-        if (config == null)
-            throw new InvalidOperationException("Job must have a rubric to generate a prompt");
+        // Use the same version as GetJobConfigQuery (Edit Job), never a historical fallback.
+        var config = job.ConfigVersions.FirstOrDefault(v => v.Id == job.CurrentConfigVersionId)
+            ?? throw new PromptGenerationRubricException(
+                "The job's current configuration is missing. Open Edit Job and save and approve its rubric before generating a prompt.");
+        if (!string.Equals(config.RubricApprovalStatus, "approved", StringComparison.OrdinalIgnoreCase))
+            throw new PromptGenerationRubricException(
+                "Approve the current rubric in Edit Job before generating a prompt. An older approved rubric will not be used.");
 
         var rubricCategories = ReadRubricCategories(config.RubricJson, out var rubricEnvelope);
 
         if (rubricCategories.Count == 0)
-            throw new InvalidOperationException("Job must have an approved rubric to generate a prompt");
+            throw new PromptGenerationRubricException(
+                "The current rubric has no categories. Open Edit Job and save and approve a rubric before generating a prompt.");
 
         var mustHaves = new List<MustHaveDto>();
         if (rubricEnvelope is not null)
         {
+            var hasMustHaveCategory = rubricEnvelope.Categories.Any(category =>
+                RubricClassification.CategoryRequirementType(category.Name) == RubricRequirementTypes.MustHave);
             mustHaves = rubricEnvelope.Items
-                .Where(item => item.RequirementType is RubricRequirementTypes.MustHave or RubricRequirementTypes.Experience)
+                .Where(item => RubricClassification.IsMustHave(
+                    rubricEnvelope.Categories.FirstOrDefault(category => category.Id == item.CategoryId)?.Name,
+                    item.RequirementType, hasMustHaveCategory))
                 .OrderBy(item => item.Order)
                 .Select(item => new MustHaveDto { Criterion = item.Text, Description = item.Text })
                 .ToList();
@@ -129,6 +139,8 @@ public class GeneratePromptCommandHandler : IRequestHandler<GeneratePromptComman
         // Build rubric context — identical structure to Stack A
         var rubricContext = new
         {
+            jobConfigVersionId = config.Id,
+            jobConfigVersionNumber = config.VersionNumber,
             jobTitle = job.Title,
             department = job.Department,
             organization = job.Organisation,
@@ -164,8 +176,8 @@ public class GeneratePromptCommandHandler : IRequestHandler<GeneratePromptComman
             ? null
             : await _instructionRepo.GetActiveAsync(request.JobId, ct)
               ?? await _instructionRepo.GetActiveAsync(null, ct);
-        var generationInstruction = instruction?.InstructionText
-            ?? DefaultGenerationInstruction;
+        var generationInstruction = (instruction?.InstructionText ?? DefaultGenerationInstruction)
+            + "\n\n" + CurrentRubricInstruction;
         var generationProfile = instruction is null
             ? profile
             : _reasoningModels is null
@@ -198,6 +210,8 @@ public class GeneratePromptCommandHandler : IRequestHandler<GeneratePromptComman
                 GeneratedBy = "llm",
                 Source = "AWR_SEQ_API",
                 GeneratedAt = DateTime.UtcNow,
+                JobConfigVersionId = config.Id,
+                JobConfigVersionNumber = config.VersionNumber,
                 GenerationInstructionVersionId = instruction?.Id,
                 GenerationInstructionScope = instruction?.JobId is null ? "system" : "job",
                 ModelId = generationProfile.ModelId,
@@ -213,6 +227,8 @@ public class GeneratePromptCommandHandler : IRequestHandler<GeneratePromptComman
                 GeneratedBy = "fallback",
                 Reason = "LLM service not available",
                 GeneratedAt = DateTime.UtcNow,
+                JobConfigVersionId = config.Id,
+                JobConfigVersionNumber = config.VersionNumber,
                 GenerationInstructionVersionId = instruction?.Id,
                 GenerationInstructionScope = instruction?.JobId is null ? "system" : "job",
                 ModelId = generationProfile.ModelId,
@@ -220,7 +236,8 @@ public class GeneratePromptCommandHandler : IRequestHandler<GeneratePromptComman
             });
         }
 
-        promptText = AppendStableOutputContract(promptText, targetScoringJson);
+        promptText = AppendStableOutputContract(promptText, targetScoringJson, mustHaves.Count, desiredCriteria.Count);
+        metadataJson = ScoringPromptRubricBinding.BindMetadata(metadataJson, config);
 
         var existing = await _promptRepo.GetByJobIdAsync(request.JobId, ct);
         var maxVersion = existing.Any() ? existing.Max(p => p.VersionNumber) : 0;
@@ -333,38 +350,36 @@ public class GeneratePromptCommandHandler : IRequestHandler<GeneratePromptComman
         return JsonSerializer.Serialize(template, new JsonSerializerOptions { WriteIndented = true });
     }
 
-    private static string AppendStableOutputContract(string promptText, string targetScoringJson)
+    private static string AppendStableOutputContract(
+        string promptText, string targetScoringJson, int mustHaveCount, int desiredCount)
     {
         return $"""
             {promptText.TrimEnd()}
+
+            {ScoringPromptContract.CalculationHeading}
+            This contract and the target template below override any conflicting instructions above.
+            Calculation and eligibility rules must use only the current rubric in the target template below.
+            - Calculate the weighted overall score using only the listed category scores and weights.
+            - There are exactly {mustHaveCount} must-have eligibility gates: only the criteria in must_have_requirements.details.entries.
+            - There are exactly {desiredCount} desired qualifications: only the qualifications in desired_criteria.
+            - Desired qualifications must never be treated as must-have eligibility gates or included in must-have counts, denominators, or missing_criteria.
+            - Determine must_have_requirements.passed only from the listed must-have entries, not from category names, descriptions, or earlier examples.
+            - If there are no must-have entries, set must_have_requirements.passed to true and missing_criteria to [].
+            - Do not restore removed criteria, move desired qualifications into must-have entries, or infer additional gates.
 
             ## Output Contract (Mandatory)
             Return exactly one JSON object that matches the target template below.
             - Keep all top-level keys and nested keys exactly as provided.
             - Keep rubric category names and weights exactly as provided.
+            - Keep must-have and desired arrays exactly as provided, including empty arrays; do not add, remove, or reclassify criteria.
             - Set candidate_name to the candidate's full name when it can be identified from the documents.
             - Populate score, evidence, pass/fail flags, notes, and tips from candidate evidence.
             - Do not add, remove, or rename keys.
             - Do not wrap the JSON in markdown code fences.
 
-            ### Target JSON Template
+            {ScoringPromptContract.TemplateHeading}
             {targetScoringJson}
             """;
-    }
-
-    private static bool ContainsRubricCategories(string? rubricJson)
-    {
-        if (string.IsNullOrWhiteSpace(rubricJson))
-            return false;
-
-        try
-        {
-            return ReadRubricCategories(rubricJson, out _).Count > 0;
-        }
-        catch
-        {
-            return false;
-        }
     }
 
     private static List<RubricCategoryDto> ReadRubricCategories(
@@ -387,6 +402,11 @@ public class GeneratePromptCommandHandler : IRequestHandler<GeneratePromptComman
             {
                 envelope = JsonSerializer.Deserialize<RubricEnvelopeModel>(rubricJson, options)
                     ?? throw new JsonException("Job rubric envelope is required.");
+                foreach (var item in envelope.Items)
+                {
+                    var category = envelope.Categories.FirstOrDefault(candidate => candidate.Id == item.CategoryId);
+                    item.RequirementType = RubricClassification.EffectiveRequirementType(category?.Name, item.RequirementType);
+                }
                 var adapter = new LegacyRubricAdapter(new RubricOrderNormalizer());
                 return adapter.ProjectLegacyCategories(envelope)
                     .Select(category => new RubricCategoryDto
@@ -440,3 +460,5 @@ public class GeneratePromptCommandHandler : IRequestHandler<GeneratePromptComman
         public string Description { get; set; } = "";
     }
 }
+
+public sealed class PromptGenerationRubricException(string message) : InvalidOperationException(message);

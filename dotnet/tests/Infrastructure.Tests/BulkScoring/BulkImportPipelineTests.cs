@@ -822,6 +822,7 @@ public sealed class BulkImportPipelineTests
         public Task<bool> DocumentExistsAsync(string documentId, CancellationToken cancellationToken = default) => inner.DocumentExistsAsync(documentId, cancellationToken);
         public Task<IReadOnlyList<ApplicationDocument>> GetDocumentsAsync(string applicationId, CancellationToken cancellationToken = default) => inner.GetDocumentsAsync(applicationId, cancellationToken);
         public Task SetDocumentBlobReferenceAsync(string documentId, string blobUri, string contentSha256, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task RecordBulkScoringConfigVersionAsync(IReadOnlyCollection<string> applicationIds, string scoringConfigVersionId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task AddScoringRunAsync(ScoringRun run, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<IReadOnlyList<ScoringRun>> GetScoringRunsAsync(string applicationId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<ScoringRun?> GetScoringRunByIdAsync(string scoringRunId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
