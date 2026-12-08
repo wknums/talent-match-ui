@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import type { RubricEnvelope } from '../../src/types/index'
 import { createLegacyConversionProposal, parseRubricEnvelope, projectDesiredCriteria, projectLegacyRubric, projectMustHaves } from '../../server/services/rubric-conversion'
 
 describe('Stack A rubric conversion', () => {
@@ -25,5 +26,24 @@ describe('Stack A rubric conversion', () => {
       .toThrow(/ambiguous rubric property/i)
     expect(() => parseRubricEnvelope('{"SchemaVersion":"rubric-v2","Categories":[],"Items":null}'))
       .toThrow(/categories and items arrays/i)
+  })
+
+  it.each([
+    ['Original extracted wording', 'Original extracted wording'],
+    ['', 'Edited requirement'],
+    [undefined, 'Edited requirement'],
+  ])('matches SharePoint stored criteria descriptions for source text %s', (sourceText, description) => {
+    const envelope: RubricEnvelope = {
+      schemaVersion: 'rubric-v2',
+      categories: [{ id: 'cat', name: 'Skills', weight: 1, order: 0 }],
+      items: [
+        { id: 'must', categoryId: 'cat', text: 'Edited requirement', sourceText, requirementType: 'must_have', order: 0, reviewStatus: 'confirmed', createdFrom: 'extracted' },
+        { id: 'desired', categoryId: 'cat', text: 'Edited requirement', sourceText, requirementType: 'desired', order: 1, reviewStatus: 'confirmed', createdFrom: 'extracted' },
+      ],
+    }
+
+    expect(projectLegacyRubric(envelope)[0].description).toBe('Edited requirement; Edited requirement')
+    expect(projectMustHaves(envelope)).toEqual([{ id: 'must', criterion: 'Edited requirement', description }])
+    expect(projectDesiredCriteria(envelope)).toEqual([{ id: 'desired', qualification: 'Edited requirement', description }])
   })
 })

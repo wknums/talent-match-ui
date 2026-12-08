@@ -1,7 +1,7 @@
 import { getPool, isAzureSql, sql } from '../db.js'
 import { T } from '../table-names.js'
 import type { Job, JobConfigVersion, JobStats } from '../../../src/types/index.js'
-import { parseRubricEnvelope, projectDesiredCriteria, projectLegacyRubric, projectMustHaves } from '../../services/rubric-conversion.js'
+import { parseRubricEnvelope, projectLegacyRubric } from '../../services/rubric-conversion.js'
 
 function parseJson<T>(val: string | null | undefined, fallback: T): T {
   if (!val) return fallback
@@ -63,8 +63,8 @@ function normalizeDesiredCriteria(raw: unknown): JobConfigVersion['desiredCriter
 function rowToConfigVersion(r: any): JobConfigVersion {
   const rubricEnvelope = parseRubricEnvelope(r.RubricJson)
   const rubric = rubricEnvelope ? projectLegacyRubric(rubricEnvelope) : normalizeRubricCategories(parseJson(r.RubricJson, []))
-  const mustHaves = rubricEnvelope ? projectMustHaves(rubricEnvelope) : normalizeMustHaves(parseJson(r.MustHavesJson, []))
-  const desiredCriteria = rubricEnvelope ? projectDesiredCriteria(rubricEnvelope) : normalizeDesiredCriteria(parseJson(r.DesiredCriteriaJson, []))
+  const mustHaves = normalizeMustHaves(parseJson(r.MustHavesJson, []))
+  const desiredCriteria = normalizeDesiredCriteria(parseJson(r.DesiredCriteriaJson, []))
 
   return {
     versionId: r.Id,

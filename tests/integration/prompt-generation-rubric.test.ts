@@ -53,8 +53,8 @@ async function seedEditedHistory() {
   await repos.jobRepo.addConfigVersion(config('original', { createdAt: '2035-01-01T00:00:00.000Z' }))
   await repos.jobRepo.addConfigVersion(config('edited', {
     rubricEnvelope: editedRubric,
-    mustHaves: [{ id: 'old', criterion: 'Deleted must-have', description: 'Old SQL requirement' }],
-    desiredCriteria: [{ id: 'old', qualification: 'Deleted desired', description: 'Old certification' }],
+    mustHaves: [{ id: 'stored-must', criterion: 'Stored eligibility gate', description: 'Stored gate details' }],
+    desiredCriteria: [{ id: 'stored-desired', qualification: 'Stored qualification', description: 'Stored qualification details' }],
     createdAt: '2001-01-01T00:00:00.000Z',
   }))
   await (await database.getPool()).request()
@@ -63,6 +63,8 @@ async function seedEditedHistory() {
     rubricApprovalStatus: 'draft',
     createdAt: '2040-01-01T00:00:00.000Z',
   }))
+  await (await database.getPool()).request()
+    .query("UPDATE Jobs SET CurrentConfigVersionId = 'edited' WHERE Id = 'job-1'")
 }
 
 function generate() {
@@ -127,8 +129,8 @@ afterAll(async () => {
   rmSync(directory, { recursive: true, force: true })
 })
 
-describe('Stack A prompt generation from approved rubrics', () => {
-  it('sends the latest approved itemized rubric, not a newer draft or extraction snapshots, to the LLM', async () => {
+describe('Stack A SharePoint branch prompt-generation parity', () => {
+  it('sends the current itemized categories and stored criteria without appending an Entra-only rubric section', async () => {
     await seedEditedHistory()
     let capturedContext: unknown
     const llm = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
@@ -144,7 +146,7 @@ describe('Stack A prompt generation from approved rubrics', () => {
     const result = await response.json() as { promptText: string; generationMetadata: { source: string } }
     expect(result.generationMetadata.source).toBe('AWR_SEQ_API')
     expect(result.promptText).toContain('Generated scoring prompt: use the customTotal output field.')
-    expect(result.promptText).not.toMatch(/Old SQL requirement|Old responsibility|Old certification|Deleted|draft requirement/)
+    expect(result.promptText).not.toContain('## Approved Rubric (Mandatory)')
     expect(llm).toHaveBeenCalledOnce()
     const expectedRubric = {
       rubricCategories: [
@@ -152,23 +154,18 @@ describe('Stack A prompt generation from approved rubrics', () => {
         { name: 'Delivery', weight: 0.4, description: 'Five years delivering services' },
       ],
       mustHaves: [
-        { criterion: 'Expert PostgreSQL', description: 'Expert PostgreSQL' },
-        { criterion: 'Five years delivering services', description: 'Five years delivering services' },
+        { criterion: 'Stored eligibility gate', description: 'Stored gate details' },
       ],
-      desiredCriteria: [{ qualification: 'Kubernetes certification', description: 'Kubernetes certification' }],
+      desiredCriteria: [{ qualification: 'Stored qualification', description: 'Stored qualification details' }],
     }
     expect(capturedContext).toMatchObject(expectedRubric)
     expect(JSON.stringify(capturedContext)).not.toMatch(/Old SQL requirement|Old responsibility|Old certification|Deleted|draft requirement/)
-    const rubricSection = result.promptText.split('## Approved Rubric (Mandatory)\n')[1]
-    expect(rubricSection).toBeDefined()
-    const rubricJson = rubricSection.slice(rubricSection.indexOf('\n') + 1)
-    expect(JSON.parse(rubricJson)).toEqual(expectedRubric)
   })
 
-  it('uses the latest approved rubric saved with legacy Blazor property casing', async () => {
+  it('retains Entra legacy Blazor casing support while using stored criteria', async () => {
     await repos.jobRepo.addConfigVersion(config('original'))
     await repos.jobRepo.addConfigVersion(config('edited', {
-      mustHaves: [{ id: 'old', criterion: 'Deleted requirement', description: 'Old source' }],
+      mustHaves: [{ id: 'stored', criterion: 'Stored gate', description: 'Stored details' }],
     }))
     const storedRubric = {
       SchemaVersion: 'rubric-v2',
@@ -181,24 +178,29 @@ describe('Stack A prompt generation from approved rubrics', () => {
     await (await database.getPool()).request()
       .input('rubric', database.sql.NVarChar, JSON.stringify(storedRubric))
       .query("UPDATE JobConfigVersions SET RubricJson = @rubric WHERE Id = 'edited'")
-    await repos.jobRepo.addConfigVersion(config('draft', { rubricApprovalStatus: 'draft' }))
-
-    const approved = await repos.jobRepo.getLatestApprovedConfig('job-1')
-    expect(approved).toMatchObject({
+    const job = await repos.jobRepo.getById('job-1')
+    expect(job?.currentVersion).toMatchObject({
       rubricEnvelope: {
         schemaVersion: 'rubric-v2',
         items: [{ id: 'item', text: 'Current Python experience', sourceText: 'Old source' }],
       },
       rubric: [{ name: 'Platform', description: 'Current Python experience', weight: 1 }],
-      mustHaves: [{ criterion: 'Current Python experience', description: 'Current Python experience' }],
+      mustHaves: [{ criterion: 'Stored gate', description: 'Stored details' }],
       desiredCriteria: [],
     })
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('Evaluate each category.', { status: 200 }))
+    let capturedContext: unknown
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      const file = (init?.body as FormData).get('specFile') as Blob
+      capturedContext = JSON.parse(await file.text())
+      return new Response('Evaluate each category.', { status: 200 })
+    })
     const response = await generate()
     expect(response.status).toBe(200)
-    const result = await response.json() as { promptText: string }
-    expect(result.promptText).toContain('Current Python experience')
-    expect(result.promptText).not.toMatch(/Deleted requirement|Old source|draft requirement/)
+    expect(capturedContext).toMatchObject({
+      rubricCategories: [{ name: 'Platform', description: 'Current Python experience' }],
+      mustHaves: [{ criterion: 'Stored gate', description: 'Stored details' }],
+    })
+    expect(JSON.stringify(capturedContext)).not.toContain('Old source')
   })
 
   it('does not mistake rubric text mentioning candidate_name for the candidate-name output contract', async () => {
@@ -212,7 +214,7 @@ describe('Stack A prompt generation from approved rubrics', () => {
     expect(result.promptText).toContain('Return valid JSON that contains a top-level candidate_name field.')
   })
 
-  it('includes the approved edited rubric in fallback output', async () => {
+  it('includes current edited categories and stored criteria in fallback output', async () => {
     await seedEditedHistory()
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Synthetic LLM failure'))
 
@@ -224,32 +226,35 @@ describe('Stack A prompt generation from approved rubrics', () => {
     expect(result.promptText).toContain('Lead incident response')
     expect(result.promptText).toContain('Kubernetes certification')
     expect(result.promptText).toContain('Support distributed teams')
+    expect(result.promptText).toContain('Stored eligibility gate: Stored gate details')
+    expect(result.promptText).toContain('Stored qualification: Stored qualification details')
     expect(result.promptText).not.toMatch(/Old SQL requirement|Old responsibility|Old certification|Deleted|draft requirement/)
   })
 
-  it('rejects generation when the job has no approved version', async () => {
+  it('uses a nonempty current draft even without an approved version, as SharePoint Stack A does', async () => {
     await repos.jobRepo.addConfigVersion(config('draft-only', { rubricApprovalStatus: 'draft' }))
     await (await database.getPool()).request().query("INSERT INTO Jobs (Id, Title, Department, Organisation, PostingDate, OrganizationId, DepartmentId) VALUES ('job-2', 'Other', 'Engineering', 'Example', '2026-01-01', 'org-1', 'dept-1')")
     await repos.jobRepo.addConfigVersion(config('other-approved', { jobId: 'job-2' }))
-    const llm = vi.spyOn(globalThis, 'fetch')
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Synthetic LLM failure'))
 
     const details = await requestFetch(`${baseUrl}/api/jobs/job-1`)
     expect(await details.json()).toMatchObject({ hasApprovedRubric: false })
 
     const response = await generate()
-    expect(response.status).toBe(400)
-    expect(await response.json()).toMatchObject({ message: expect.stringMatching(/approved rubric/i) })
-    expect(llm).not.toHaveBeenCalled()
+    expect(response.status).toBe(200)
+    const generated = await response.json() as { promptText: string }
+    expect(generated.promptText).toContain('draft-only requirement')
+    expect(generated.promptText).not.toContain('other-approved requirement')
 
     const createResponse = await requestFetch(`${baseUrl}/api/jobs/job-1/prompts`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ promptText: 'A draft prompt' }),
     })
-    expect(createResponse.status).toBe(400)
+    expect(createResponse.status).toBe(201)
   })
 
-  it('does not silently fall back to an older approved rubric when the latest approved rubric is empty', async () => {
+  it('does not fall back to a historical approved rubric when the current rubric is empty', async () => {
     await repos.jobRepo.addConfigVersion(config('older'))
     await repos.jobRepo.addConfigVersion(config('empty', { rubric: [] }))
     const llm = vi.spyOn(globalThis, 'fetch')
@@ -261,7 +266,7 @@ describe('Stack A prompt generation from approved rubrics', () => {
     expect(llm).not.toHaveBeenCalled()
   })
 
-  it('enables prompt management and saving with an approved rubric when a newer draft is empty', async () => {
+  it('rejects creation and generation for an empty current draft despite an older approved rubric', async () => {
     await repos.jobRepo.addConfigVersion(config('approved'))
     await repos.jobRepo.addConfigVersion(config('empty-draft', { rubric: [], rubricApprovalStatus: 'draft' }))
 
@@ -276,11 +281,13 @@ describe('Stack A prompt generation from approved rubrics', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ promptText: 'A prompt using the approved rubric', source: 'generated' }),
     })
-    expect(response.status).toBe(201)
-    expect(await response.json()).toMatchObject({ promptText: 'A prompt using the approved rubric' })
+    expect(response.status).toBe(400)
+    const llm = vi.spyOn(globalThis, 'fetch')
+    expect((await generate()).status).toBe(400)
+    expect(llm).not.toHaveBeenCalled()
   })
 
-  it('preserves legacy rubric descriptions and criteria from the latest approved version', async () => {
+  it('uses the current draft rather than a historical approved version', async () => {
     await repos.jobRepo.addConfigVersion(config('old'))
     await repos.jobRepo.addConfigVersion(config('legacy', {
       rubric: [{ id: 'legacy', name: 'Legacy Skills', weight: 1, description: 'Current category description' }],
@@ -293,14 +300,11 @@ describe('Stack A prompt generation from approved rubrics', () => {
     const response = await generate()
     expect(response.status).toBe(200)
     const result = await response.json() as { promptText: string }
-    expect(result.promptText).toContain('Legacy Skills')
-    expect(result.promptText).toContain('Current category description')
-    expect(result.promptText).toContain('Current criterion: Current criterion details')
-    expect(result.promptText).toContain('Current qualification: Current qualification details')
-    expect(result.promptText).not.toContain('draft requirement')
+    expect(result.promptText).toContain('draft requirement')
+    expect(result.promptText).not.toMatch(/Legacy Skills|Current category description|Current criterion|Current qualification/)
   })
 
-  it('switches to an edited rubric only after its new version is approved', async () => {
+  it('uses current edited categories before and after approval without changing Entra save behavior', async () => {
     await repos.jobRepo.addConfigVersion(config('original'))
     const updateResponse = await requestFetch(`${baseUrl}/api/jobs/job-1/config`, {
       method: 'PUT',
@@ -311,8 +315,9 @@ describe('Stack A prompt generation from approved rubrics', () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Synthetic LLM failure'))
 
     const beforeApproval = await (await generate()).json() as { promptText: string }
-    expect(beforeApproval.promptText).toContain('original requirement')
-    expect(beforeApproval.promptText).not.toContain('Expert PostgreSQL')
+    expect(beforeApproval.promptText).not.toContain('original requirement')
+    expect(beforeApproval.promptText).toContain('Expert PostgreSQL')
+    expect(beforeApproval.promptText).toContain('Expert PostgreSQL: Old SQL requirement')
 
     const approvalResponse = await requestFetch(`${baseUrl}/api/jobs/job-1/rubric-approval`, {
       method: 'PUT',
@@ -324,7 +329,9 @@ describe('Stack A prompt generation from approved rubrics', () => {
     const afterApproval = await (await generate()).json() as { promptText: string }
     expect(afterApproval.promptText).toContain('Expert PostgreSQL')
     expect(afterApproval.promptText).toContain('Kubernetes certification')
-    expect(afterApproval.promptText).not.toMatch(/original requirement|Old SQL requirement|Old certification/)
+    expect(afterApproval.promptText).not.toContain('original requirement')
+    expect(afterApproval.promptText).toContain('Expert PostgreSQL: Old SQL requirement')
+    expect(afterApproval.promptText).toContain('Kubernetes certification: Old certification')
   })
 
   it('persists cleared itemized criteria and does not regenerate deleted requirements', async () => {
@@ -346,13 +353,18 @@ describe('Stack A prompt generation from approved rubrics', () => {
     expect(updateResponse.status).toBe(200)
     const saved = await repos.jobRepo.getById('job-1')
     expect(saved?.currentVersion).toMatchObject({ rubricEnvelope: emptyRubric, mustHaves: [], desiredCriteria: [] })
-    const llm = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('Score the candidate and include candidate_name.', { status: 200 }))
+    let capturedContext: unknown
+    const llm = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      const file = (init?.body as FormData).get('specFile') as Blob
+      capturedContext = JSON.parse(await file.text())
+      return new Response('Score the candidate and include candidate_name.', { status: 200 })
+    })
 
     const response = await generate()
     expect(response.status).toBe(200)
     const result = await response.json() as { promptText: string }
-    expect(result.promptText).toContain('"mustHaves": []')
-    expect(result.promptText).toContain('"desiredCriteria": []')
+    expect(capturedContext).toMatchObject({ mustHaves: [], desiredCriteria: [] })
+    expect(result.promptText).not.toContain('## Approved Rubric (Mandatory)')
     expect(result.promptText).not.toMatch(/Deleted must-have|Deleted desired|Old must-have|Old desired/)
 
     llm.mockRejectedValue(new Error('Synthetic LLM failure'))

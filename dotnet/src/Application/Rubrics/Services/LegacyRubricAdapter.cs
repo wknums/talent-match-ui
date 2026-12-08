@@ -1,5 +1,6 @@
 using System.Text.Json;
 using TalentMatch.Application.Rubrics.Models;
+using TalentMatch.Domain.Rubrics;
 
 namespace TalentMatch.Application.Rubrics.Services;
 
@@ -131,8 +132,12 @@ public sealed class LegacyRubricAdapter
 
     public string ProjectMustHavesJson(RubricEnvelopeModel envelope)
     {
+        var hasMustHaveCategory = envelope.Categories.Any(category =>
+            RubricClassification.CategoryRequirementType(category.Name) == RubricRequirementTypes.MustHave);
         var items = envelope.Items
-            .Where(item => item.RequirementType is RubricRequirementTypes.MustHave or RubricRequirementTypes.Experience)
+            .Where(item => RubricClassification.IsMustHave(
+                envelope.Categories.FirstOrDefault(category => category.Id == item.CategoryId)?.Name,
+                item.RequirementType, hasMustHaveCategory))
             .Select(item => new
             {
                 Criterion = item.Text,

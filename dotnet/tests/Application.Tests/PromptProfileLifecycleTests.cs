@@ -131,7 +131,7 @@ public sealed class PromptProfileLifecycleTests
             });
         var llm = new Mock<ILlmProxyService>();
         llm.Setup(item => item.SendPromptAsync(
-                "job-specific instruction",
+                It.Is<string>(text => text.StartsWith("job-specific instruction", StringComparison.Ordinal)),
                 It.IsAny<string>(),
                 CurrentProfile,
                 It.IsAny<CancellationToken>()))
@@ -160,6 +160,10 @@ public sealed class PromptProfileLifecycleTests
         added.ReasoningLevel.Should().Be(CurrentProfile.ReasoningLevel);
         added.GenerationMetadataJson.Should().Contain("\"GenerationInstructionScope\":\"job\"");
         added.PromptText.Should().Contain("## Output Contract (Mandatory)");
+        var binding = ScoringPromptRubricBinding.Require(added);
+        binding.JobConfigVersionId.Should().Be("current-config");
+        binding.JobConfigVersionNumber.Should().Be(1);
+        ScoringPromptRubricBinding.ValidatePrompt(added, binding);
         reasoningModels.Verify(item => item.ResolveForExecutionAsync(
             "passthrough-llm",
             "medium",
@@ -195,7 +199,8 @@ public sealed class PromptProfileLifecycleTests
             });
         var llm = new Mock<ILlmProxyService>();
         llm.Setup(item => item.SendPromptAsync(
-                "system instruction", It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                It.Is<string>(text => text.StartsWith("system instruction", StringComparison.Ordinal)),
+                It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync("generated");
 
         await new GeneratePromptCommandHandler(
@@ -363,10 +368,13 @@ public sealed class PromptProfileLifecycleTests
             Title = "Engineer",
             Department = "Engineering",
             Organisation = "Example",
+            CurrentConfigVersionId = "current-config",
             ConfigVersions =
             [
                 new JobConfigVersion
                 {
+                    Id = "current-config",
+                    JobId = "job-1",
                     VersionNumber = 1,
                     RubricApprovalStatus = "approved",
                     RubricJson = """[{"name":"Skills","weight":1,"description":"Match"}]""",

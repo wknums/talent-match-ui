@@ -86,13 +86,20 @@ public static class PromptEndpoints
             HttpContext httpContext,
             ISender mediator) =>
         {
-            var actor = httpContext.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "unknown";
-            var prompt = await mediator.Send(new GeneratePromptCommand(
-                jobId,
-                actor,
-                request.ModelId,
-                request.ReasoningLevel));
-            return Results.Created($"/api/jobs/{jobId}/prompts/{prompt.Id}", prompt);
+            try
+            {
+                var actor = httpContext.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "unknown";
+                var prompt = await mediator.Send(new GeneratePromptCommand(
+                    jobId,
+                    actor,
+                    request.ModelId,
+                    request.ReasoningLevel));
+                return Results.Created($"/api/jobs/{jobId}/prompts/{prompt.Id}", prompt);
+            }
+            catch (PromptGenerationRubricException ex)
+            {
+                return Results.Conflict(new { error = "current_rubric_required", message = ex.Message });
+            }
         });
 
         group.MapPost("/{promptId}/approve-production", async (string jobId, string promptId, HttpContext httpContext, ISender mediator) =>

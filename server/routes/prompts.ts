@@ -136,8 +136,7 @@ export function createPromptsRouter() {
       }
 
       // Validate job has approved rubric (FR-033)
-      const approvedConfig = await jobRepo.getLatestApprovedConfig(jobId)
-      if (!approvedConfig?.rubric.length) {
+      if (!job.currentVersion?.rubric || job.currentVersion.rubric.length === 0) {
         return res.status(400).json({
           error: 'Validation Error',
           message: 'Job must have an approved rubric before creating prompts (FR-033)'
@@ -371,8 +370,8 @@ export function createPromptsRouter() {
         return res.status(404).json({ error: 'Not Found', message: 'Job not found' })
       }
 
-      const config = await jobRepo.getLatestApprovedConfig(jobId)
-      if (!config?.rubric.length) {
+      const config = job.currentVersion
+      if (!config?.rubric || config.rubric.length === 0) {
         return res.status(400).json({
           error: 'Validation Error',
           message: 'Job must have an approved rubric to generate a prompt'
@@ -392,7 +391,7 @@ export function createPromptsRouter() {
           criterion: mh.criterion,
           description: mh.description,
         })),
-        desiredCriteria: config.desiredCriteria.map(dc => ({
+        desiredCriteria: (config.desiredCriteria || []).map(dc => ({
           qualification: dc.qualification,
           description: dc.description,
         })),
@@ -469,17 +468,6 @@ export function createPromptsRouter() {
       }
 
       promptText = ensureCandidateNamePromptContract(promptText)
-      if (generationMetadata.source === 'AWR_SEQ_API') {
-        promptText = `${promptText.trimEnd()}
-
-## Approved Rubric (Mandatory)
-Use the following approved categories, weights, and requirements when evaluating the candidate. If an earlier instruction conflicts with this rubric, follow this rubric. The rubric describes evaluation criteria, not the format of the scoring response.
-${JSON.stringify({
-  rubricCategories: rubricContext.rubricCategories,
-  mustHaves: rubricContext.mustHaves,
-  desiredCriteria: rubricContext.desiredCriteria,
-}, null, 2)}`
-      }
 
       await audit.appendEvent(
         req.user?.username || 'unknown',

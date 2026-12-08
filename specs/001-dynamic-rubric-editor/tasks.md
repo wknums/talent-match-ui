@@ -309,3 +309,39 @@ Task: T043 [US4] Stack B diagnostics UI
 
 - [X] Q019 [P] Add Stack A regression tests in `tests/integration/prompt-generation-rubric.test.ts` and `tests/integration/job-config-rubric.test.ts` verifying prompt generation uses the latest approved config when a newer draft exists, uses edited `rubric-v2` item text for the generation context and output rubric, excludes deleted criteria instead of restoring stale projections, and rejects generation when no approved rubric exists.
 - [X] Q020 Fix Stack A rubric selection and projection in `server/routes/prompts.ts`, `server/routes/jobs.ts`, `server/storage/repos/job-repo.ts`, and `server/services/rubric-conversion.ts`: load the latest approved config version for generation, derive category/must-have/desired text from its current item text and assignments rather than `sourceText` or stale legacy projections, enforce approval server-side, and preserve intentionally empty criteria when saving an edited `rubric-v2` config. Depends: Q019.
+
+## Follow-up: SharePoint branch prompt-generation parity
+
+The explicit branch-parity request supersedes Q019/Q020's generation selection and
+read-projection behavior. Use `001-sharepoint-bulk-scoring` at
+`e9d9c6854a3cf77eb349c8980b2e81835c425349` as the implementation authority.
+Preserve Entra authorization and unrelated config-save behavior.
+
+- [X] Q021 Port the authoritative 24 `GeneratePromptCommandTests` cases in `dotnet/tests/Application.Tests/GeneratePromptCommandTests.cs` and update `tests/integration/prompt-generation-rubric.test.ts` to assert SharePoint's Stack A behavior; observe regression failures before implementation.
+- [X] Q022 Align `dotnet/src/Application/Prompts/Commands/GeneratePromptCommand.cs`, its contract/binding helpers under `dotnet/src/Application/Prompts/Services/`, `dotnet/src/Domain/Rubrics/RubricClassification.cs`, `dotnet/src/Application/Rubrics/Services/LegacyRubricAdapter.cs`, and the generation conflict mapping in `dotnet/src/Web.Server/Endpoints/PromptEndpoints.cs` with SharePoint. Depends: Q021.
+- [X] Q023 Align generation and prompt creation in `server/routes/prompts.ts`, criteria reads in `server/storage/repos/job-repo.ts`, and criteria description projections in `server/services/rubric-conversion.ts` with SharePoint while retaining `authorizeJobResources`, casing validation and unrelated Entra behavior. Cover source-text, empty-text and missing-text projection cases in `tests/unit/rubric-conversion.test.ts`. Depends: Q021.
+- [X] Q024 Run focused .NET/TypeScript generation, rubric, lifecycle and authorization regressions and builds; record the exact scope, stack-specific semantics and limitations in `INTEGRATION.md` and this task list. Depends: Q022, Q023.
+
+Validation evidence (2026-12-08):
+
+- Before implementation: authoritative .NET generation tests failed 19/24;
+  Stack A generation parity tests failed 8/10. The additional stored-description
+  regression failed before aligning the write projections.
+- After implementation: all 400 Application.Tests passed (including the exact
+  24 SharePoint generation cases); 21 focused Web.Tests passed (generation
+  conflict/success responses, denial before dispatch, and Entra access controls).
+- Stack A: 71 tests passed across generation, config persistence, rubric
+  conversion, scoring governance, job authorization and Entra admin capabilities.
+- .NET Web.Server Release build passed with 10 warnings. Stack A production
+  client build passed using the existing `--noCheck` build setting; Vite reported
+  CSS, mixed import and bundle-size warnings. The final Stack A server TypeScript
+  build and ESLint checks on all changed TypeScript files also passed.
+- Git setup and existing ignore rules were verified; no ignore changes were
+  needed. Node was absent from PATH; a portable official Node 22.23.5 executable,
+  verified against the publisher's SHA-256 checksum, matched the installed
+  SQLite native module without changing dependencies.
+- No live model, Azure SQL or browser E2E validation was performed. No numeric
+  coverage measurement is claimed. Unrelated scoring-lifecycle changes were
+  not imported. The source branch, Entra authorization and the existing
+  untracked `docs/ENTRA_AUTHORIZATION.pdf` were preserved; no commit or branch
+  switch was made.

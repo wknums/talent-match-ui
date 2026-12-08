@@ -118,7 +118,7 @@ export function projectMustHaves(envelope: RubricEnvelope): MustHave[] {
     .map((item, index) => ({
       id: item.id || `must-have-${index + 1}`,
       criterion: item.text,
-      description: item.text,
+      description: item.sourceText || item.text,
     }))
 }
 
@@ -128,7 +128,7 @@ export function projectDesiredCriteria(envelope: RubricEnvelope): DesiredCriteri
     .map((item, index) => ({
       id: item.id || `desired-${index + 1}`,
       qualification: item.text,
-      description: item.text,
+      description: item.sourceText || item.text,
     }))
 }
 
