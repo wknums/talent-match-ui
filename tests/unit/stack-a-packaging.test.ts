@@ -45,6 +45,8 @@ describe('Stack A packaging', () => {
 
   it('stamps the compiled authentication mode into build metadata', () => {
     expect(packageScript).toMatch(/"authMode": "\$VITE_APP_AUTH_MODE"/)
+    const deploy = readFileSync(resolve('infra/scripts/deploy-stack-a-app.sh'), 'utf8')
+    expect(deploy).toContain('read_artifact_metadata "$ARTIFACT_PATH" dist/build-info.json authMode')
   })
 
   it('reuses validated local dependencies but supports clean CI installs', () => {

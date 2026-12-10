@@ -33,7 +33,7 @@ if [[ ! -f "$ARTIFACT_PATH" ]]; then
 fi
 
 expected_auth_mode="${APP_AUTH_MODE:-simple}"
-artifact_auth_mode="$(unzip -p "$ARTIFACT_PATH" dist/build-info.json 2>/dev/null | sed -n 's/.*"authMode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+artifact_auth_mode="$(read_artifact_metadata "$ARTIFACT_PATH" dist/build-info.json authMode)"
 if [[ -n "$artifact_auth_mode" && "$artifact_auth_mode" != "$expected_auth_mode" ]]; then
   log_fatal "Artifact authentication mode is '$artifact_auth_mode' but environment profile requires '$expected_auth_mode'. Rebuild with: ./infra/scripts/package-stack-a.sh $ENV_FILE"
 fi
