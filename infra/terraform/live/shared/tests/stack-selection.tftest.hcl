@@ -13,6 +13,28 @@ mock_provider "azuread" {
   }
 }
 mock_provider "azurerm" {
+  mock_data "azurerm_client_config" {
+    defaults = {
+      tenant_id = "55555555-5555-5555-5555-555555555555"
+    }
+  }
+  mock_data "azurerm_virtual_network" {
+    defaults = {
+      id       = "/subscriptions/88888888-8888-8888-8888-888888888888/resourceGroups/rg-network-test/providers/Microsoft.Network/virtualNetworks/vnet-test"
+      location = "australiaeast"
+    }
+  }
+  mock_data "azurerm_subnet" {
+    defaults = {
+      id = "/subscriptions/88888888-8888-8888-8888-888888888888/resourceGroups/rg-network-test/providers/Microsoft.Network/virtualNetworks/vnet-test/subnets/snet-sql-private-endpoints"
+    }
+  }
+  mock_data "azurerm_key_vault" {
+    defaults = {
+      id        = "/subscriptions/88888888-8888-8888-8888-888888888888/resourceGroups/rg-vault-test/providers/Microsoft.KeyVault/vaults/kv-existing-test"
+      vault_uri = "https://kv-existing-test.vault.azure.net/"
+    }
+  }
   mock_data "azurerm_mssql_server" {
     defaults = {
       id = "/subscriptions/88888888-8888-8888-8888-888888888888/resourceGroups/rg-data-test/providers/Microsoft.Sql/servers/sql-talentmatch-test"
@@ -162,5 +184,66 @@ run "shared_only_has_no_runtime_identities_or_awr_roles" {
   assert {
     condition     = output.identity_stack_a_id == "" && output.identity_stack_b_id == "" && output.entra_stack_a_client_id == "" && output.entra_stack_b_client_id == "" && length(data.azuread_service_principal.awr_api) == 0
     error_message = "A shared-only environment must not provision runtime identities, SPAs or AWReason assignments."
+  }
+}
+
+# Plan-only runs keep newly created vault IDs unknown to exercise count evaluation.
+run "new_vault_with_new_private_endpoint_subnet" {
+  command = plan
+  variables {
+    stack_target                     = "stack-b"
+    enable_key_vault                 = true
+    reuse_vnet                       = true
+    vnet_name                        = "vnet-test"
+    vnet_resource_group              = "rg-network-test"
+    integration_subnet_cidr          = "10.0.0.0/26"
+    sql_private_endpoint_subnet_cidr = "10.0.1.0/27"
+  }
+}
+
+run "new_vault_with_reused_private_endpoint_subnet" {
+  command = plan
+  variables {
+    stack_target               = "stack-b"
+    enable_key_vault           = true
+    reuse_vnet                 = true
+    vnet_name                  = "vnet-test"
+    vnet_resource_group        = "rg-network-test"
+    integration_subnet_cidr    = "10.0.0.0/26"
+    reuse_sql_private_endpoint = true
+  }
+}
+
+run "reused_vault_retains_private_connectivity" {
+  command = plan
+  variables {
+    enable_key_vault           = true
+    reuse_key_vault            = true
+    existing_key_vault_name    = "kv-existing-test"
+    existing_key_vault_rg      = "rg-vault-test"
+    reuse_vnet                 = true
+    vnet_name                  = "vnet-test"
+    vnet_resource_group        = "rg-network-test"
+    integration_subnet_cidr    = "10.0.0.0/26"
+    reuse_sql_private_endpoint = true
+  }
+  assert {
+    condition     = output.key_vault_id == "/subscriptions/88888888-8888-8888-8888-888888888888/resourceGroups/rg-vault-test/providers/Microsoft.KeyVault/vaults/kv-existing-test"
+    error_message = "Private networking must retain the adopted vault as its connection target."
+  }
+}
+
+run "disabled_vault_has_no_private_endpoint" {
+  command = plan
+  variables {
+    reuse_vnet                 = true
+    vnet_name                  = "vnet-test"
+    vnet_resource_group        = "rg-network-test"
+    integration_subnet_cidr    = "10.0.0.0/26"
+    reuse_sql_private_endpoint = true
+  }
+  assert {
+    condition     = output.key_vault_id == "" && module.networking[0].key_vault_private_endpoint_id == ""
+    error_message = "Disabling Key Vault must not create or expose a Key Vault private endpoint."
   }
 }

@@ -72,8 +72,14 @@ variable "sql_server_name" {
   default     = ""
 }
 
+variable "enable_key_vault_private_endpoint" {
+  description = "Create Key Vault private connectivity; must be known during planning"
+  type        = bool
+  default     = false
+}
+
 variable "key_vault_id" {
-  description = "Key Vault resource ID for private endpoint connectivity; empty disables the Key Vault private endpoint"
+  description = "Key Vault resource ID used as the private endpoint connection target when enable_key_vault_private_endpoint is true"
   type        = string
   default     = ""
 }

@@ -231,13 +231,14 @@ module "networking" {
   existing_subnet_name = var.existing_integration_subnet_name
   subnet_cidr          = var.integration_subnet_cidr
 
-  reuse_sql_private_endpoint       = var.reuse_sql_private_endpoint
-  sql_private_endpoint_subnet_name = var.sql_private_endpoint_subnet_name
-  sql_private_endpoint_subnet_cidr = var.sql_private_endpoint_subnet_cidr
-  sql_server_id                    = module.sql.server_id
-  sql_server_name                  = module.sql.server_name
-  key_vault_id                     = module.key_vault.id
-  key_vault_name                   = module.key_vault.name
+  reuse_sql_private_endpoint        = var.reuse_sql_private_endpoint
+  sql_private_endpoint_subnet_name  = var.sql_private_endpoint_subnet_name
+  sql_private_endpoint_subnet_cidr  = var.sql_private_endpoint_subnet_cidr
+  sql_server_id                     = module.sql.server_id
+  sql_server_name                   = module.sql.server_name
+  enable_key_vault_private_endpoint = var.enable_key_vault
+  key_vault_id                      = module.key_vault.id
+  key_vault_name                    = module.key_vault.name
 
   tags = local.tags
 }
