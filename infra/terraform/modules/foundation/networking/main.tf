@@ -10,7 +10,7 @@ locals {
   reuse_subnet                      = var.existing_subnet_name != ""
   create_subnet                     = var.subnet_cidr != ""
   create_sql_private_endpoint       = !var.reuse_sql_private_endpoint
-  create_key_vault_private_endpoint = var.key_vault_id != ""
+  create_key_vault_private_endpoint = var.enable_key_vault_private_endpoint
 }
 
 resource "terraform_data" "validate_subnet_mode" {

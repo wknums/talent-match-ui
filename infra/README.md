@@ -1143,6 +1143,17 @@ The module performs a data source lookup on an existing VNet (never creates one)
 
 When `AZ_SQL_PRIVATE_ENDPOINT_REUSE=FALSE`, it also creates a dedicated private endpoint subnet, an Azure SQL private endpoint, the `privatelink.database.windows.net` private DNS zone, a VNet link, and the endpoint DNS zone group.
 
+When Key Vault is enabled, the networking module also creates its private
+endpoint, the `privatelink.vaultcore.azure.net` private DNS zone, and a VNet
+link. It shares the SQL private endpoint subnet, looking up that subnet when
+SQL Private Link is reused.
+
+The shared root passes `enable_key_vault` to the networking module's
+`enable_key_vault_private_endpoint` input. Direct module callers must set this
+boolean explicitly. Resource counts use this plan-time flag, not the vault ID,
+so a new vault and its private connectivity can be planned in one operation
+without a staged `-target` apply.
+
 The module outputs a stable `integration_subnet_id` regardless of mode.
 
 ### Output Flow
