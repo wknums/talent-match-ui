@@ -9,7 +9,7 @@ describe('Stack B dependency security', () => {
   it('pins local and CI builds to a patched stable SDK', () => {
     const global = JSON.parse(read('global.json'))
     expect(global.sdk).toEqual({
-      version: '10.0.402',
+      version: '10.0.405',
       rollForward: 'latestPatch',
       allowPrerelease: false,
     })
@@ -19,8 +19,8 @@ describe('Stack B dependency security', () => {
 
   it('audits every dependency and fails on advisories or unavailable audit data', () => {
     const props = read('dotnet/Directory.Build.props')
-    expect(read('NuGet.Config')).toContain('<auditSources>')
-    expect(read('NuGet.Config')).toContain('value="https://data.nuget.org/v3/index.json"')
+    expect(read('dotnet/NuGet.Config')).toContain('<auditSources>')
+    expect(read('dotnet/NuGet.Config')).toContain('value="https://data.nuget.org/v3/index.json"')
     expect(props).toContain('<NuGetAudit>true</NuGetAudit>')
     expect(props).toContain('<NuGetAuditMode>all</NuGetAuditMode>')
     expect(props).toContain('<NuGetAuditLevel>low</NuGetAuditLevel>')
@@ -32,7 +32,7 @@ describe('Stack B dependency security', () => {
 
   it('aligns Microsoft .NET 10 package references to the shared patched version', () => {
     expect(read('dotnet/Directory.Build.props'))
-      .toContain('<DotNetPatchVersion>10.0.13</DotNetPatchVersion>')
+      .toContain('<DotNetPatchVersion>10.0.16</DotNetPatchVersion>')
     for (const project of [
       'src/Application/TalentMatch.Application.csproj',
       'src/Infrastructure/TalentMatch.Infrastructure.csproj',
@@ -44,11 +44,15 @@ describe('Stack B dependency security', () => {
       expect(read(`dotnet/${project}`)).not.toMatch(/Version="10\.0\.\d+"/)
       expect(read(`dotnet/${project}`)).toContain('Version="$(DotNetPatchVersion)"')
     }
+    expect(read('dotnet/src/Web.Server/TalentMatch.Web.Server.csproj'))
+      .toContain('Include="Microsoft.Identity.Web" Version="4.16.1"')
   })
 
-  it('overrides the vulnerable transitive PKCS dependency at its infrastructure root', () => {
+  it('overrides vulnerable transitive cryptography dependencies at their roots', () => {
     expect(read('dotnet/src/Infrastructure/TalentMatch.Infrastructure.csproj'))
       .toContain('Include="System.Security.Cryptography.Pkcs" Version="$(DotNetPatchVersion)"')
+    expect(read('dotnet/src/Web.Server/TalentMatch.Web.Server.csproj'))
+      .toContain('Include="Microsoft.Bcl.Cryptography" Version="$(DotNetPatchVersion)"')
   })
 
   it('pins the runtime patch without changing ordinary framework-dependent builds', () => {

@@ -14,7 +14,8 @@
     </PackageReference>
     <PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly.Server" Version="$(DotNetPatchVersion)" />
     <PackageReference Include="Microsoft.AspNetCore.DataProtection" Version="$(DotNetPatchVersion)" NoWarn="NU1510" />
-    <PackageReference Include="Microsoft.Identity.Web" Version="4.7.0" />
+    <PackageReference Include="Microsoft.Identity.Web" Version="4.16.1" />
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="$(DotNetPatchVersion)" />
     <PackageReference Include="Microsoft.OpenApi" Version="2.7.5" />
     <PackageReference Include="OpenTelemetry.Extensions.Hosting" Version="1.19.1" />
     <PackageReference Include="System.Security.Cryptography.Xml" Version="$(DotNetPatchVersion)" NoWarn="NU1510" />
