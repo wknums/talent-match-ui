@@ -640,7 +640,7 @@ az account set --subscription "<AZURE_SUBSCRIPTION_ID-from-profile>"
 Stack B packaging requires the SDK selected by the repository's `global.json`.
 It audits all solution dependencies and fails on any known NuGet advisory or
 unavailable audit data. The self-contained Linux x64 artifact includes the pinned
-.NET and ASP.NET Core 10.0.14 runtime, so it does not depend on App Service receiving
+.NET and ASP.NET Core 10.0.16 runtime, so it does not depend on App Service receiving
 that shared-runtime patch first. Keep the existing `dotnet TalentMatch.Web.Server.dll`
 startup command. Runtime security updates require repackaging and redeployment;
 they are not inherited automatically from the platform's shared runtime.

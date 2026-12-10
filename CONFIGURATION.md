@@ -824,13 +824,24 @@ the endpoint; preserve the intended resource ownership and Terraform state.
 
 ### Stack B dependency and runtime security
 
-`global.json` selects the stable .NET SDK 10.0.402 feature band, with patch
+`global.json` selects the stable .NET SDK 10.0.405 in the 10.0.4xx feature band, with patch
 roll-forward only. Local builds and the deployment workflow use that same SDK
 selection. `dotnet/Directory.Build.props` aligns Microsoft .NET 10 package
-references to 10.0.14 and audits direct and transitive dependencies at every
-severity. `NuGet.Config` explicitly selects the public NuGet vulnerability
+references to 10.0.16 and audits direct and transitive dependencies at every
+severity. `dotnet/NuGet.Config` explicitly selects the public NuGet vulnerability
 database without changing package download sources. Advisories and unavailable
 audit data fail restore/build rather than being suppressed.
+
+`Microsoft.Identity.Web` is pinned separately to 4.16.1. The validation advisory
+[GHSA-rqwp-67g9-2w53](https://github.com/advisories/GHSA-rqwp-67g9-2w53)
+affects 10.0.15 as well as earlier .NET 10 patches; the identity advisory
+[GHSA-699m-v2jh-245p](https://github.com/advisories/GHSA-699m-v2jh-245p)
+requires 4.16.1 on the 4.x line. Installing a newer SDK alone does not update
+these package pins or the runtime embedded in an existing deployment.
+
+The server also overrides the identity stack's transitive
+`Microsoft.Bcl.Cryptography` dependency to the shared .NET patch. The SQLite
+native library pin is 2.1.14 to satisfy EF Core 10.0.16.
 
 The Stack B packager forces an audited restore of the entire solution before
 publishing. CI also runs the solution tests before uploading the artifact.
@@ -842,7 +853,7 @@ dotnet list dotnet/TalentMatch.slnx package --vulnerable --include-transitive --
 ```
 
 The Stack B deployment packager publishes a self-contained `linux-x64` application
-with .NET and ASP.NET Core 10.0.14, using the shared `DotNetPatchVersion` pin.
+with .NET and ASP.NET Core 10.0.16, using the shared `DotNetPatchVersion` pin.
 It restores the Release runtime assets explicitly and refuses to package output
 without the bundled runtime. The packager passes `PackageStackB=true`; only the
 server project maps that flag to Linux x64/self-contained settings, leaving the
