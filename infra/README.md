@@ -650,6 +650,9 @@ Both artifact deployment scripts load the environment profile, validate the
 Azure context, resolve the app name from Terraform output, and verify Kudu
 deployment history if Azure CLI loses its OneDeploy polling connection. They
 succeed only when Kudu reports the latest deployment with success status `4`.
+Build metadata checks read the ZIP with `unzip`, or Windows PowerShell when
+`unzip` is unavailable in Git Bash. Missing or invalid metadata stops deployment
+before upload; artifact contract checks are not bypassed.
 The Stack A script also enables the required on-host Oryx build settings before
 deploying.
 

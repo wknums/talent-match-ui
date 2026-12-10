@@ -19,6 +19,8 @@ describe('Stack A packaging', () => {
     expect(packageScript).toContain('server/storage/repos/administration-repo.js')
     expect(packageScript).not.toMatch(/VITE_ENTRA_(?:SYSTEM_ADMIN|RUNTIME_READER|ADMIN_SQL)/)
     const deploy = readFileSync(resolve('infra/scripts/deploy-stack-a-app.sh'), 'utf8')
+    expect(deploy).toContain('read_artifact_metadata "$ARTIFACT_PATH" dist/build-info.json administrationContract')
+    expect(deploy).toContain('read_artifact_metadata "$ARTIFACT_PATH" dist/build-info.json authMode')
     expect(deploy).toContain('validate_runtime_administration_settings')
     expect(deploy).toContain('shared-authority-v1')
   })

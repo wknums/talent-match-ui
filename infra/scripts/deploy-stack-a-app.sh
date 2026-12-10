@@ -34,7 +34,7 @@ if [[ ! -f "$ARTIFACT_PATH" ]]; then
 fi
 
 expected_auth_mode="${APP_AUTH_MODE:-simple}"
-artifact_auth_mode="$(unzip -p "$ARTIFACT_PATH" dist/build-info.json 2>/dev/null | sed -n 's/.*"authMode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+artifact_auth_mode="$(read_artifact_metadata "$ARTIFACT_PATH" dist/build-info.json authMode)"
 if [[ -n "$artifact_auth_mode" && "$artifact_auth_mode" != "$expected_auth_mode" ]]; then
   log_fatal "Artifact authentication mode is '$artifact_auth_mode' but environment profile requires '$expected_auth_mode'. Rebuild with: ./infra/scripts/package-stack-a.sh $ENV_FILE"
 fi
@@ -46,7 +46,7 @@ if [[ -z "$STACK_A_APP_NAME" ]]; then
   log_fatal "Failed to resolve Stack A app name from terraform output"
 fi
 if [[ "${APP_AUTH_MODE:-simple}" == entra ]]; then
-  artifact_contract="$(unzip -p "$ARTIFACT_PATH" dist/build-info.json | node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>process.stdout.write(JSON.parse(s).administrationContract??""))')"
+  artifact_contract="$(read_artifact_metadata "$ARTIFACT_PATH" dist/build-info.json administrationContract)"
   [[ "$artifact_contract" == shared-authority-v1 ]] || log_fatal "Artifact lacks the shared-authority-v1 contract; rebuild before deployment."
   validate_runtime_administration_settings a "$STACK_A_APP_NAME"
 fi

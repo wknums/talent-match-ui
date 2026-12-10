@@ -825,6 +825,54 @@ print_banner() {
   echo ""
 }
 
+read_artifact_metadata() {
+  local artifact_path="${1:?Usage: read_artifact_metadata <artifact_path> <entry_name> <property>}"
+  local entry_name="${2:?}" property="${3:?}" metadata
+  metadata="$(
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -p "$artifact_path" "$entry_name"
+    elif command -v powershell.exe >/dev/null 2>&1; then
+      local native_path
+      native_path="$(to_native_script_path "$artifact_path")" || exit 1
+      ARTIFACT_METADATA_ZIP_PATH="$native_path" ARTIFACT_METADATA_ENTRY_NAME="$entry_name" \
+        powershell.exe -NoProfile -NonInteractive -Command '
+          $ErrorActionPreference = "Stop"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($env:ARTIFACT_METADATA_ZIP_PATH)
+          try {
+            $entry = $archive.GetEntry($env:ARTIFACT_METADATA_ENTRY_NAME)
+            if ($null -eq $entry) { throw "Required build metadata entry is missing." }
+            $reader = [System.IO.StreamReader]::new($entry.Open())
+            try { [Console]::Out.Write($reader.ReadToEnd()) }
+            finally { $reader.Dispose() }
+          } finally { $archive.Dispose() }
+        '
+    else
+      log_fatal "Reading artifact metadata requires unzip or Windows PowerShell (powershell.exe) on PATH."
+    fi
+  )" || log_fatal "Unable to read '$entry_name' from artifact '$artifact_path'; check the ZIP or rebuild it."
+
+  printf '%s' "$metadata" | node -e '
+    let input = "";
+    process.stdin.on("data", chunk => input += chunk).on("end", () => {
+      let metadata;
+      try { metadata = JSON.parse(input); }
+      catch {
+        console.error("Artifact build metadata is not valid JSON.");
+        process.exitCode = 1;
+        return;
+      }
+      const value = metadata?.[process.argv[1]];
+      if (value != null && typeof value !== "string") {
+        console.error("Artifact build metadata property must be a string.");
+        process.exitCode = 1;
+        return;
+      }
+      process.stdout.write(value ?? "");
+    });
+  ' "$property" || log_fatal "Unable to validate build metadata in artifact '$artifact_path'."
+}
+
 # ---------------------------------------------------------------------------
 # create_zip_artifact — Create a zip file from a directory
 # ---------------------------------------------------------------------------

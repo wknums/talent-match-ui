@@ -44,7 +44,7 @@ if [[ -z "$STACK_B_APP_NAME" ]]; then
   log_fatal "Failed to resolve Stack B app name; set STACK_B_APP_NAME or initialize the Terraform state"
 fi
 if [[ "${APP_AUTH_MODE:-simple}" == entra ]]; then
-  artifact_contract="$(unzip -p "$ARTIFACT_PATH" wwwroot/build-info.json | node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>process.stdout.write(JSON.parse(s).administrationContract??""))')"
+  artifact_contract="$(read_artifact_metadata "$ARTIFACT_PATH" wwwroot/build-info.json administrationContract)"
   [[ "$artifact_contract" == shared-authority-v1 ]] || log_fatal "Artifact lacks the shared-authority-v1 contract; rebuild before deployment."
   validate_runtime_administration_settings b "$STACK_B_APP_NAME"
 fi

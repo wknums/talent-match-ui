@@ -11,6 +11,7 @@ describe('Stack B dependency security', () => {
     expect(script).toContain('"administrationContract": "shared-authority-v1"')
     expect(script).toContain('TalentMatch.Infrastructure.dll')
     const deploy = read('infra/scripts/deploy-stack-b-app.sh')
+    expect(deploy).toContain('read_artifact_metadata "$ARTIFACT_PATH" wwwroot/build-info.json administrationContract')
     expect(deploy).toContain('validate_runtime_administration_settings')
     expect(deploy).toContain('shared-authority-v1')
     expect(script).not.toMatch(/ENTRA_RUNTIME_READER.*wwwroot/)
